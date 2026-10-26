@@ -396,3 +396,9 @@ compares terminal pressure/flow within solver tolerance. It does not establish
 MOX pressure datum, valve sign, cardiac period, RCR compatibility or a complete
 physiological cardiac cycle.
 
+## Hepatic vascular datasets
+
+The [hepatic import workflow](doc/hepatic_datasets.md) downloads checked IRCAD,
+LIRCAD and VSNet sources and converts one segmented vascular class at a time to
+a MetricFlowX line-network VTK in SI units. Geometry-derived radii are kept
+separate from user-supplied wall and terminal coefficients.

@@ -72,6 +72,7 @@ performance
 performance_campaign
 tutorials
 reproducibility
+hepatic_datasets
 api
 references
 ```
