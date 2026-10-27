@@ -89,7 +89,14 @@ are left to the author for the final rerun.
 
 ## Complete parameter-source inventory
 
-The active input set contains 41 tracked parameter sources.
+The active application input set contains 41 tracked parameter sources. Six
+additional library regression fixtures live in `tests/parameters/` and are
+configured into `build/tests/parameters/`. They retain the pre-rollout inputs
+for assembly, constitutive and API checks, without standalone IDA-runner
+settings. The inflow, output-schedule and work-limit integration checks also
+start from the constant fixture and apply their own time/solver controls.
+The audit reports these separately as `library regression fixture` (47 total
+tracked sources).
 
 | Source | Policy |
 |---|---|
