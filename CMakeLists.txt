@@ -158,6 +158,7 @@ string(TOUPPER "${_benchmark_variant}" _benchmark_variant_upper)
 deal_ii_setup_target(benchmark_assembly ${_benchmark_variant_upper})
 target_link_libraries(benchmark_assembly metric_flow_x)
 
+
 # Add tests
 enable_testing()
 add_subdirectory(tests)
