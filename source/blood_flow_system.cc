@@ -7424,22 +7424,28 @@ namespace MetricFlowX
   // ============================================================================
   // check_mass_conservation  ->  mass_conservation.csv
   //
-  // Compares dV/dt (finite difference between consecutive outputs of the
-  // integrated cross-sectional area) with the net flux through the inlet and
-  // the terminals.  The reductions are collective; only rank 0 writes.
+  // Compares dV/dt (the integrated IDA area derivative when available, or a
+  // finite difference between consecutive outputs otherwise) with the net
+  // flux through the inlet and terminals.  The reductions are collective;
+  // only rank 0 writes.
   // ============================================================================
   template <int dim, int spacedim>
   void
-  BloodFlowSystem<dim, spacedim>::check_mass_conservation(const VectorType &y,
-                                                          const double t) const
+  BloodFlowSystem<dim, spacedim>::check_mass_conservation(
+    const VectorType &y,
+    const double      t,
+    const VectorType *ydot) const
   {
     TimerOutput::Scope timer(computing_timer, "check_mass_conservation");
 
-    // Force y_relevant to reflect *this* y, not whatever trial iterate IDA
-    // last evaluated a residual/Jacobian at.  Without this, the volume
-    // integral below can read a stale snapshot, producing exact-zero dV/dt on
-    // some steps and an overshooting "catch-up" jump on the next.
-    update_ghosted_vectors(y);
+    // This routine is collective, so every rank must either provide the IDA
+    // derivative or use the output-to-output fallback.
+    const unsigned int derivative_ranks =
+      Utilities::MPI::sum(ydot != nullptr ? 1u : 0u, mpi_communicator_);
+    const unsigned int n_ranks =
+      Utilities::MPI::n_mpi_processes(mpi_communicator_);
+    AssertThrow(derivative_ranks == 0 || derivative_ranks == n_ranks,
+                ExcMessage("All MPI ranks must pass the same ydot state."));
 
     const FEValuesExtractors::Scalar area_extr(0);
     const QGauss<dim>                quad(fe_degree + 2);
@@ -7448,7 +7454,33 @@ namespace MetricFlowX
                                        update_values | update_JxW_values);
 
     std::vector<double> A_q(quad.size());
-    double              local_volume = 0.0;
+    double              ida_dVdt = 0.0;
+    if (derivative_ranks != 0)
+      {
+        // Reuse the existing ghosted vector sequentially; do not retain a
+        // second full locally relevant state just for this diagnostic.
+        update_ghosted_vectors(*ydot);
+        double local_dVdt = 0.0;
+        for (const auto &cell : dof_handler_.active_cell_iterators())
+          {
+            if (!cell->is_locally_owned())
+              continue;
+            hp_fev.reinit(cell);
+            const auto &fev = hp_fev.get_present_fe_values();
+            fev[area_extr].get_function_values(y_relevant, A_q);
+            for (unsigned int q = 0; q < quad.size(); ++q)
+              local_dVdt += A_q[q] * fev.JxW(q);
+          }
+        ida_dVdt = Utilities::MPI::sum(local_dVdt, mpi_communicator_);
+      }
+
+    // Force y_relevant to reflect *this* y, not whatever trial iterate IDA
+    // last evaluated a residual/Jacobian at.  Without this, the volume
+    // integral below can read a stale snapshot, producing exact-zero dV/dt on
+    // some steps and an overshooting "catch-up" jump on the next.
+    update_ghosted_vectors(y);
+
+    double local_volume = 0.0;
     for (const auto &cell : dof_handler_.active_cell_iterators())
       {
         if (!cell->is_locally_owned())
@@ -7489,7 +7521,9 @@ namespace MetricFlowX
 
     const double dt = t - mass_prev_t;
     const double dVdt =
-      (dt > 0.0) ? (total_volume - mass_prev_volume) / dt : 0.0;
+      derivative_ranks != 0 ?
+        ida_dVdt :
+        ((dt > 0.0) ? (total_volume - mass_prev_volume) / dt : 0.0);
     const double imbalance = dVdt - net_flux;
 
     // Normalise against a slowly varying flow scale (running peak |net_flux|),
@@ -7700,7 +7734,7 @@ namespace MetricFlowX
                                                     const VectorType *ydot)
   {
     write_csv_row(t, sol, ydot);
-    check_mass_conservation(sol, t);
+    check_mass_conservation(sol, t, ydot);
   }
 
   // ============================================================================

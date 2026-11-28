@@ -44,9 +44,11 @@ test()
   flow.setup();
   auto y = flow.make_state();
   flow.initialize_state(y, 0.0);
+  auto ydot = flow.make_state();
+  ydot      = y;
   flow.open_output_files();
-  flow.write_output_step(0.0, y);
-  flow.write_output_step(0.125, y);
+  flow.write_output_step(0.0, y, &ydot);
+  flow.write_output_step(0.125, y, &ydot);
   auto pressure = flow.make_state();
   flow.compute_pressure(y, pressure);
   flow.output_results(y, pressure, 0);
@@ -139,6 +141,12 @@ test()
       AssertThrow(mass.GetRowCount() == 2 && mass.GetColumnCount() == 6 &&
                     mass.GetCell<double>("t", 1) == 0.125,
                   ExcInternalError());
+      const double total_volume = mass.GetCell<double>("total_volume", 0);
+      const double area_rate    = mass.GetCell<double>("dVdt", 0);
+      AssertThrow(std::abs(area_rate - total_volume) <=
+                    1.e-12 * std::max(std::abs(total_volume), 1.e-30),
+                  ExcMessage(
+                    "Mass diagnostics must use the IDA area derivative."));
       const auto statistics = read("ida_statistics.csv");
       AssertThrow(statistics.GetRowCount() == 2 &&
                     statistics.GetColumnCount() == 15 &&
