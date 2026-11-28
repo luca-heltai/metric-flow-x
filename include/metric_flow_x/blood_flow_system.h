@@ -1081,7 +1081,9 @@ namespace MetricFlowX
     write_scaling_timings() const;
 
     void
-    check_mass_conservation(const VectorType &y, const double t) const;
+    check_mass_conservation(const VectorType &y,
+                            const double      t,
+                            const VectorType *ydot = nullptr) const;
 
     void
     open_csv_files();
