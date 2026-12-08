@@ -1,6 +1,7 @@
 # Current transient parameter policy
 
-All application `.prm` and `.prm.in` sources were reviewed. These are inputs for the forthcoming paper runs,
+All application `.prm` and `.prm.in` sources were reviewed against
+`f922927df89e58a0bd316aca26d971f955d6c24e`. These are inputs for the forthcoming paper runs,
 including the Raksha/Müller experiment matrix. Earlier local measurements must
 be regenerated; none is treated as a published result that freezes an input.
 
@@ -27,6 +28,7 @@ Both tolerance multipliers start at 100. The loose hold lasts 30% of the run;
 the geometric tightening ends at the last IDA output time at or before 60%.
 If grid snapping leaves too short a tightening interval, the hold is reduced to
 half the cutoff duration. The remaining trajectory uses final tolerances.
+
 
 For the three wall-model inputs, final time is 0.001 s and the IDA output period
 is 0.005 s. There is no interior output time on which to end a ramp. They use
@@ -61,8 +63,6 @@ the source copies now agree with the canonical `.prm.in` (including the 15 s
 bifurcation template). Dataset filenames and physical input values are retained.
 This audit does not claim that every external dataset is already downloaded.
 
-The two initialization benchmark inputs were updated.
-
 ## Generated experiments and static verification
 
 `scripts/reproduce_paper.py` applies the policy to all 43 manifest variants.
@@ -93,13 +93,13 @@ are left to the author for the final rerun.
 
 ## Complete parameter-source inventory
 
-The active application input set contains 41 tracked parameter sources. Seven
+The active application input set contains 34 tracked parameter sources. Four
 additional regression fixtures live in `tests/parameters/` and are
 configured into `build/tests/parameters/`. They retain the pre-rollout inputs
-for assembly, constitutive and API checks, without standalone IDA-runner
-settings. The inflow, wall, ADAN iterative, output-schedule and work-limit integration
+for assembly and API checks, without standalone IDA-runner
+settings. The inflow, ADAN56 iterative, output-schedule and work-limit integration
 checks also start from these fixtures and apply their own time/solver controls.
-The audit reports these separately as `library regression fixture` (48 total
+The audit reports these separately as `library regression fixture` (38 total
 tracked sources).
 
 | Source | Policy |
@@ -128,9 +128,6 @@ tracked sources).
 | `parameters/networks_by_svv/network_50k.prm` | transient; ramp enabled |
 | `parameters/networks_by_svv/network_60k.prm` | transient; ramp enabled |
 | `parameters/stationary.prm.in` | stationary |
-| `parameters/wall_arterial.prm.in` | short transient; uniform component tolerances |
-| `parameters/wall_mixed.prm.in` | short transient; uniform component tolerances |
-| `parameters/wall_venous.prm.in` | short transient; uniform component tolerances |
 | `reproducibility/parameters/bifurcation.prm.in` | transient; ramp enabled |
 | `reproducibility/parameters/cerebral.prm.in` | transient; ramp enabled |
 | `reproducibility/parameters/liver.prm.in` | transient; ramp enabled |

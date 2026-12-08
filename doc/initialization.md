@@ -115,10 +115,6 @@ a positive R1 is retained between the vessel and capacitor, on both arterial
 and venous ends. Signed fluxes permit inward flow at a venous port. Only independent
 outlets provide reservoir pressure anchors. Each hydraulically connected
 component needs an anchor, even if its 1D mesh has several disconnected parts.
-The coupled elastic graph supports Nonlinear walls by inverting the positive-tangent
-branch connected to the reference area. A pressure outside that branch is an
-error, rather than a clipped initial state.
-
 Interpolate pressure according to accumulated resistance, invert the configured
 compliant tube law including the current external pressure, and set nodal
 velocities to `Q/A`. Preserve branch discontinuities and the native orientation.
@@ -163,50 +159,6 @@ to be accepted without error-test or convergence failures. It covers rest and
 initial time and external pressure. Perturbed traces provide a negative control
 that must be corrected. Consistency does not guarantee acceptance of an
 arbitrarily large first step.
-
-## Native viscoelastic consistency
-
-With `Viscoelastic wall = true`, the same native policy prepares a consistent
-pair without `IDACalcIC`. The Kelvin–Voigt stress contains $\nu(A)\dot A$, so
-pressure-closure equations couple traces to cell-area rates. Those rates also
-depend on traces through continuity: independent face/junction solves and a
-subsequent inverse-mass reconstruction would omit this coupling.
-
-Let $P_a$ select algebraic traces and $P_d$ select cell/capacitor variables.
-Keep $P_d y_0$ fixed at the physical seed, set $P_a\dot y_0=0$, and solve
-
-$$
-F(t_0,y_0,\dot y_0)=0,\qquad
-J_{IC}=F_yP_a+F_{\dot y}P_d/h_0.
-$$
-
-The unknown combines $P_a y$ with $h_0P_d\dot y$, where $h_0$ is the initial
-step size (or the existing consistency time horizon when that size is zero).
-An elastic trace correction and mass-only derivative reconstruction provide a
-predictor; the complete viscous residual must still pass the final bounds.
-The implementation selects columns from the existing analytic state and rate
-Jacobians; it does not approximate $F_{\dot y}$ by the block mass matrix.
-Physical column scales and equation sensitivity to final IDA error weights
-normalize the global sparse Newton system. It uses `Use direct solver` and the
-existing backend-specific direct or preconditioned GMRES solvers. Direct MPI
-solves with PETSc support either PETSc MUMPS or native deal.II MUMPS, as in the
-time integrator; otherwise select the iterative solver. Native deal.II MUMPS
-requires deal.II 9.7 or newer and nonempty DoF ownership on every rank. No dense network-sized matrix is gathered to a root rank.
-
-Backtracking requires a decreasing complete scaled residual and finite positive
-areas with positive elastic wave-speed modulus. The final check uses the same
-algebraic and mass-normalized differential defect bounds as the elastic
-initializer. Differential seed values remain unchanged; algebraic time
-derivatives remain zero. Exhausted iterations or failed admissibility/consistency
-checks stop the run before time integration.
-
-`test_native_viscoelastic_initialization` checks arterial, venous and mixed
-arterial/venous/dural networks, degrees one and two, direct and iterative solves,
-nonzero inflow/external pressure, the full residual, the fixed seed and the
-zero-viscosity limit against the elastic initializer. MPI cases include ranks
-without owned cells. Integration tests inspect the initial diagnostics to ensure
-that native runs perform no IDA initial-condition residual or linear solves,
-and compare native trajectories with explicit IDA correction on nonempty ranks.
 
 ## Looser tolerances during discarded startup
 
@@ -344,7 +296,7 @@ Times below are medians; speed ratios are medians of same-host paired ratios.
 | 10k / 2 ms | 1 | Native 0D | 1.3527 | 137.377 | 353 |
 
 Native rest removes `CalcIC`: its initialization total improves 6.07 times on
-10k, with a modest complete-process gain of 1.019 times. ADAN complete-process
+10k, with a modest complete-process gain of 1.019 times. ADAN56 complete-process
 ratios are 1.071 (MPI 1) and 1.024 (MPI 2). The 0D seed changes the physical
 initial state: it helps ADAN, but makes this 10k run 2.97 times slower. **Rest
 remains the default.** The tested 10k two-rank iterative solve did not converge

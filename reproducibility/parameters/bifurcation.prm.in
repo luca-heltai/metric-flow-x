@@ -1,6 +1,6 @@
 # Canonical input for new runs with current MetricFlowX; import details in manifest.json.
 subsection MetricFlowSystem<1, 3>
-  # Startup policy; see doc/transient_parameters.md.
+  # Startup policy documented in doc/transient_parameters.md.
   set Run mode = transient
   set Initial state source = steady network
   set Initial condition policy = native

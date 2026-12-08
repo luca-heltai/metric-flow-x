@@ -19,53 +19,6 @@ namespace MetricFlowX
   /// @cond INTERNAL
   namespace
   {
-    // Invert only the positive-tangent branch connected to the reference
-    // state. The arterial law need not remain monotone at arbitrary dilation.
-    double
-    reference_branch_area(const WallLaw &wall,
-                          const double   pressure,
-                          const double   reference_area,
-                          const double   thickness)
-    {
-      AssertThrow(std::isfinite(pressure),
-                  ExcMessage("Nonfinite seed pressure."));
-      double lo = reference_area, hi = reference_area;
-      for (unsigned int step = 0;
-           wall.elastic(lo, reference_area, thickness).pressure > pressure;
-           ++step)
-        {
-          AssertThrow(step < 100,
-                      ExcMessage(
-                        "Cannot bracket the Nonlinear seed area below reference."));
-          lo *= .8;
-        }
-      for (unsigned int step = 0;
-           wall.elastic(hi, reference_area, thickness).pressure < pressure;
-           ++step)
-        {
-          AssertThrow(
-            step < 100 &&
-              wall.elastic(hi, reference_area, thickness).first > 0.,
-            ExcMessage(
-              "Seed pressure is outside the supported Nonlinear reference branch."));
-          hi *= 1.1;
-        }
-      AssertThrow(
-        wall.elastic(hi, reference_area, thickness).first > 0.,
-        ExcMessage(
-          "Seed bracket leaves the hyperbolic Nonlinear reference branch."));
-      for (unsigned int iteration = 0; iteration < 64; ++iteration)
-        {
-          const double middle = .5 * (lo + hi);
-          if (wall.elastic(middle, reference_area, thickness).pressure <
-              pressure)
-            lo = middle;
-          else
-            hi = middle;
-        }
-      return .5 * (lo + hi);
-    }
-
     using Index = types::global_dof_index;
 
     void
@@ -349,21 +302,14 @@ namespace MetricFlowX
                   const double transmural =
                     pressure -
                     external_pressure({t, point, edge.vessel_id, cell->id()});
-                  double a;
-                  if (v.wall.type == WallLaw::Type::square_root)
-                    {
-                      const double root =
-                        std::sqrt(ad) +
-                        ad / v.beta_p * (transmural - v.p0 - v.p_d);
-                      AssertThrow(
-                        std::isfinite(root) && root > 0.,
-                        ExcMessage(
-                          "The graph pressure has no admissible positive-area tube-law inverse."));
-                      a = root * root;
-                    }
-                  else
-                    a = reference_branch_area(v.wall, transmural, ad, v.h_wall);
-                  const auto component =
+                  const double root =
+                    std::sqrt(ad) + ad / v.beta_p * (transmural - v.p0 - v.p_d);
+                  AssertThrow(
+                    std::isfinite(root) && root > 0.,
+                    ExcMessage(
+                      "The graph pressure has no admissible positive-area tube-law inverse."));
+                  const double a = root * root;
+                  const auto   component =
                     cell->get_fe().system_to_component_index(i).first;
                   values.emplace_back(ldofs[i],
                                       component == 0 || component == 2 ?
@@ -538,9 +484,6 @@ namespace MetricFlowX
                 invalid = 1;
             if (Utilities::MPI::max(invalid, mpi_communicator_) != 0)
               continue;
-            if (wall_model != "Square root" &&
-                !has_admissible_wall_states(trial))
-              continue;
             assemble_g(trial, g);
             double norm = 0.;
             invalid     = 0;
@@ -698,307 +641,6 @@ namespace MetricFlowX
   // so the face-local elastic correction cannot be used here.
   template <int dim, int spacedim>
   void
-  BloodFlowSystem<dim, spacedim>::correct_viscoelastic_initial_pair(
-    VectorType  &state,
-    VectorType  &state_dot,
-    const double t)
-  {
-    ensure_linear_system_matrix();
-
-    // The elastic face solution is a useful predictor and gives the exact
-    // zero-viscosity limit. Its mass-only rates are subsequently corrected
-    // by the full coupled equations, never accepted without verification.
-    correct_initial_traces(state, t);
-    const auto predictor_iterations =
-      initial_state_diagnostics_.trace_iterations;
-    reconstruct_initial_derivative(state, state_dot, t);
-    const double horizon = ida_parameters.initial_step_size > 0. ?
-                             ida_parameters.initial_step_size :
-                             std::min(1., ida_parameters.final_time - t);
-    AssertThrow(std::isfinite(horizon) && horizon > 0.,
-                ExcMessage("Invalid initial consistency time horizon."));
-    auto residual = make_state(), rhs = make_state(), update = make_state();
-    auto scales = make_state(), errors = make_state(), kinds = make_state();
-    auto trial = make_state(), trial_dot = make_state();
-    auto atol = make_state();
-    if (use_componentwise_tolerances)
-      atol = make_absolute_tolerances();
-    else
-      atol = ida_parameters.absolute_tolerance;
-    // Physical column scaling is independent of the Newton iterate. A rate
-    // column represents a state change over the initial time horizon.
-    for (const auto i : locally_owned_dofs_)
-      {
-        const bool algebraic = trace_dofs_owned.is_element(i);
-        kinds(i)             = algebraic ? 1. : 0.;
-        errors(i) =
-          (atol(i) + ida_parameters.relative_tolerance * std::abs(state(i))) /
-          (algebraic ? 1. : horizon);
-        scales(i) = std::max(1., std::abs(double(state(i)))) / horizon;
-      }
-    std::vector<Index> indices(fe_collection_.max_dofs_per_cell());
-    for (const auto &cell : dof_handler_.active_cell_iterators())
-      if (cell->is_locally_owned())
-        {
-          indices.resize(cell->get_fe().n_dofs_per_cell());
-          cell->get_dof_indices(indices);
-          for (unsigned int j = 0; j < indices.size(); ++j)
-            {
-              const auto component =
-                cell->get_fe().system_to_component_index(j).first;
-              if (component == 4)
-                continue;
-              const double ad =
-                compute_a_d_at_point(cell, support_point(cell, j));
-              scales(indices[j]) =
-                (component % 2 == 0 ?
-                   ad :
-                   compute_wave_speed(ad, cell->material_id(), ad)) /
-                (component < 2 ? horizon : 1.);
-            }
-        }
-    scales.compress(VectorOperation::insert);
-    errors.compress(VectorOperation::insert);
-    kinds.compress(VectorOperation::insert);
-    VectorType relevant_scales, relevant_errors, relevant_kinds;
-    reinit_state(initial_trace_weights_);
-    for (unsigned int iteration = 0;
-         iteration < initial_consistency_max_iterations;
-         ++iteration)
-      {
-        assemble_state_jacobian(t, state, state_dot);
-        assemble_derivative_jacobian(t, state, state_dot);
-        if (iteration == 0)
-          {
-            // The distributed matrix graph can contain columns beyond the FE
-            // ghost layer, including structural zeros from remote assembly.
-            // Import metadata for the complete row graph, not just FE ghosts.
-            IndexSet columns(locally_owned_dofs_);
-            for (const auto *matrix : {state_jacobian_matrix_.get(),
-                                       derivative_jacobian_matrix_.get()})
-              for (const auto row : locally_owned_dofs_)
-                for (auto entry = matrix->begin(row); entry != matrix->end(row);
-                     ++entry)
-                  columns.add_index(entry->column());
-            columns.compress();
-            for (auto *v :
-                 {&relevant_scales, &relevant_errors, &relevant_kinds})
-              v->reinit(locally_owned_dofs_, columns, mpi_communicator_);
-            relevant_scales = scales;
-            relevant_errors = errors;
-            relevant_kinds  = kinds;
-          }
-        linear_system_matrix     = 0.;
-        initial_trace_weights_   = 0.;
-        auto         row_weights = make_state();
-        unsigned int invalid     = 0;
-        for (const auto row : locally_owned_dofs_)
-          {
-            double weight = 0.;
-            for (const bool state_block : {true, false})
-              {
-                const auto &matrix = state_block ? *state_jacobian_matrix_ :
-                                                   *derivative_jacobian_matrix_;
-                for (auto entry = matrix.begin(row); entry != matrix.end(row);
-                     ++entry)
-                  {
-                    const auto column = entry->column();
-                    if ((relevant_kinds(column) > 0.) == state_block)
-                      weight +=
-                        std::abs(entry->value()) * relevant_errors(column);
-                  }
-              }
-            if (!std::isfinite(weight) || weight <= 0.)
-              invalid = 1;
-            row_weights(row) = weight;
-            if (trace_dofs_owned.is_element(row))
-              initial_trace_weights_(row) = weight;
-          }
-        AssertThrow(
-          Utilities::MPI::max(invalid, mpi_communicator_) == 0,
-          ExcMessage(
-            "Invalid or singular native viscoelastic initial Jacobian scaling."));
-        row_weights.compress(VectorOperation::insert);
-        initial_trace_weights_.compress(VectorOperation::insert);
-        verify_initial_pair(state, state_dot, t, false);
-        const double norm =
-          std::max(initial_state_diagnostics_.algebraic_defect,
-                   initial_state_diagnostics_.differential_defect);
-        initial_state_diagnostics_.trace_iterations =
-          predictor_iterations + iteration;
-        if (verbosity > 0)
-          pcout << "Initial viscoelastic iteration " << iteration
-                << ", scaled residual " << norm << '\n';
-        if (norm <= initial_consistency_tolerance)
-          return;
-        assemble_residual(t, state, state_dot, residual);
-        for (const auto row : locally_owned_dofs_)
-          {
-            rhs(row) = -residual(row) / row_weights(row);
-            for (const bool state_block : {true, false})
-              {
-                const auto &matrix = state_block ? *state_jacobian_matrix_ :
-                                                   *derivative_jacobian_matrix_;
-                for (auto entry = matrix.begin(row); entry != matrix.end(row);
-                     ++entry)
-                  {
-                    const auto column = entry->column();
-                    if ((relevant_kinds(column) > 0.) == state_block)
-                      linear_system_matrix.add(row,
-                                               column,
-                                               entry->value() *
-                                                 relevant_scales(column) /
-                                                 row_weights(row));
-                  }
-              }
-          }
-        rhs.compress(VectorOperation::insert);
-        linear_system_matrix.compress(VectorOperation::add);
-        update = 0.;
-        SolverControl control(1000, std::max(1.e-14, 1.e-11 * rhs.l2_norm()));
-        if (use_direct_solver)
-          {
-#ifdef METRIC_FLOW_X_WITH_PETSC
-#  ifdef DEAL_II_PETSC_WITH_MUMPS
-            PETScWrappers::SparseDirectMUMPS solver(control);
-            solver.solve(linear_system_matrix, update, rhs);
-#  else
-#    if defined(DEAL_II_WITH_MUMPS) && DEAL_II_VERSION_GTE(9, 7, 0)
-            if (n_mpi_processes > 1)
-              {
-                AssertThrow(
-                  Utilities::MPI::min(
-                    locally_owned_dofs_.n_elements(),
-                    linear_system_matrix.get_mpi_communicator()) > 0,
-                  ExcMessage(
-                    "Native deal.II MUMPS requires an owned DoF on every rank. Use fewer MPI ranks, PETSc MUMPS, or Use direct solver = false."));
-                SparseDirectMUMPS solver(
-                  SparseDirectMUMPS::AdditionalData(),
-                  linear_system_matrix.get_mpi_communicator());
-                solver.initialize(linear_system_matrix);
-                solver.vmult(update, rhs);
-              }
-            else
-#    endif
-              {
-#    ifdef DEAL_II_WITH_UMFPACK
-                AssertThrow(
-                  n_mpi_processes == 1,
-                  ExcMessage(
-                    "Native viscoelastic parallel direct initialization requires native deal.II MUMPS or PETSc with MUMPS; set Use direct solver = false."));
-                SerialDirectSolver solver;
-                solver.initialize(linear_system_matrix);
-                solver.vmult(update, rhs);
-#    else
-              AssertThrow(
-                false,
-                ExcMessage(
-                  "Native viscoelastic direct initialization needs UMFPACK or MUMPS; set Use direct solver = false."));
-#    endif
-              }
-#  endif
-#else
-            TrilinosWrappers::SolverDirect solver(control);
-            solver.initialize(linear_system_matrix);
-            solver.solve(update, rhs);
-#endif
-          }
-        else
-          {
-            IterativePreconditioner preconditioner;
-            initialize_iterative_preconditioner(preconditioner,
-                                                linear_system_matrix);
-            typename LA::SolverGMRES::AdditionalData data;
-            data.right_preconditioning = true;
-            LA::SolverGMRES solver(control, data);
-            solver.solve(linear_system_matrix, update, rhs, preconditioner);
-          }
-        bool accepted = false;
-        for (double damping = 1.; damping >= std::ldexp(1., -16); damping *= .5)
-          {
-            trial     = state;
-            trial_dot = state_dot;
-            invalid   = 0;
-            for (const auto i : locally_owned_dofs_)
-              {
-                const double delta = damping * scales(i) * update(i);
-                if (trace_dofs_owned.is_element(i))
-                  trial(i) = state(i) + delta;
-                else
-                  trial_dot(i) = state_dot(i) + delta;
-                if (!std::isfinite(trial(i)) || !std::isfinite(trial_dot(i)) ||
-                    ((component_dofs_[0].is_element(i) ||
-                      component_dofs_[2].is_element(i)) &&
-                     trial(i) <= 0.))
-                  invalid = 1;
-              }
-            // Positive area alone is insufficient for the arterial law:
-            // reject non-hyperbolic trial states collectively before assembly.
-            for (const auto &cell : dof_handler_.active_cell_iterators())
-              if (cell->is_locally_owned())
-                {
-                  indices.resize(cell->get_fe().n_dofs_per_cell());
-                  cell->get_dof_indices(indices);
-                  const auto &vp = vessel_map.at(cell->material_id());
-                  for (unsigned int j = 0; j < indices.size(); ++j)
-                    if ((cell->get_fe().system_to_component_index(j).first ==
-                           0 ||
-                         cell->get_fe().system_to_component_index(j).first ==
-                           2))
-                      {
-                        const double area = trial(indices[j]);
-                        if (!std::isfinite(area) || area <= 0.)
-                          {
-                            invalid = 1;
-                            continue;
-                          }
-                        const double slope =
-                          vp.wall
-                            .elastic(area,
-                                     compute_a_d_at_point(
-                                       cell, support_point(cell, j)),
-                                     vp.h_wall)
-                            .first;
-                        if (!std::isfinite(slope) || slope <= 0.)
-                          invalid = 1;
-                      }
-                }
-            trial.compress(VectorOperation::insert);
-            trial_dot.compress(VectorOperation::insert);
-            if (Utilities::MPI::max(invalid, mpi_communicator_) != 0)
-              continue;
-            verify_initial_pair(trial, trial_dot, t, false);
-            const double candidate =
-              std::max(initial_state_diagnostics_.algebraic_defect,
-                       initial_state_diagnostics_.differential_defect);
-            if (candidate <= (1. - 1.e-4 * damping) * norm ||
-                candidate <= initial_consistency_tolerance)
-              {
-                state     = trial;
-                state_dot = trial_dot;
-                accepted  = true;
-                if (candidate <= initial_consistency_tolerance)
-                  {
-                    initial_state_diagnostics_.trace_iterations =
-                      predictor_iterations + iteration + 1;
-                    return;
-                  }
-                break;
-              }
-          }
-        AssertThrow(
-          accepted,
-          ExcMessage(
-            "No admissible decreasing native viscoelastic initial correction; check the seed, wall law and boundary data."));
-      }
-    AssertThrow(
-      false,
-      ExcMessage(
-        "Native viscoelastic initial consistency did not converge within its iteration limit."));
-  }
-
-  template <int dim, int spacedim>
-  void
   BloodFlowSystem<dim, spacedim>::initialize_consistent_state(
     VectorType  &state,
     VectorType  &state_dot,
@@ -1019,13 +661,8 @@ namespace MetricFlowX
     initial_state_diagnostics_ = InitialStateDiagnostics{};
     reinit_state(state);
     compute_initial_solution(state, t);
-    if (viscoelastic_wall)
-      correct_viscoelastic_initial_pair(state, state_dot, t);
-    else
-      {
-        correct_initial_traces(state, t);
-        reconstruct_initial_derivative(state, state_dot, t);
-      }
+    correct_initial_traces(state, t);
+    reconstruct_initial_derivative(state, state_dot, t);
     verify_initial_pair(state, state_dot, t);
   }
 
@@ -1043,10 +680,6 @@ namespace MetricFlowX
                                              const VectorType &,
                                              const double,
                                              const bool);
-  template void
-  BloodFlowSystem<1, 3>::correct_viscoelastic_initial_pair(VectorType &,
-                                                           VectorType &,
-                                                           const double);
   template void
   BloodFlowSystem<1, 3>::initialize_consistent_state(VectorType &,
                                                      VectorType &,

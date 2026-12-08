@@ -74,7 +74,6 @@ set(METRIC_FLOW_X_SOURCES
   source/checkpoint.cc
   source/blood_flow_system.cc
   source/vessel_partitioning.cc
-  source/viscous_wall.cc
   source/blood_flow_initialization.cc
   source/inflow_series.cc
   source/steady_network.cc
@@ -156,7 +155,6 @@ list(GET METRIC_FLOW_X_BUILD_TYPES 0 _benchmark_variant)
 string(TOUPPER "${_benchmark_variant}" _benchmark_variant_upper)
 deal_ii_setup_target(benchmark_assembly ${_benchmark_variant_upper})
 target_link_libraries(benchmark_assembly metric_flow_x)
-
 
 # Add tests
 enable_testing()

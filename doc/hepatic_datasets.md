@@ -2,8 +2,7 @@
 
 This workflow downloads upstream datasets and converts **one segmented vascular
 class at a time** into a legacy ASCII `UNSTRUCTURED_GRID` containing `VTK_LINE`
-cells and the arrays consumed by MetricFlowX. It complements the ADAN arterial
-workflow with image-derived hepatic geometry. The solver equations are unchanged.
+cells and the arrays consumed by MetricFlowX. The solver equations are unchanged.
 
 The output is an exploratory voxel-centerline model. Import compatibility does
 not establish anatomical accuracy or physiological validity. In particular,

@@ -31,16 +31,7 @@ test()
                  {"p_d", "10000 666.666"},
                  {"p0", "0 0"},
                  {"L", ".1 .1"},
-                 {"r_d", ".005641895835 .007978845608"},
-                 {"nonlinear_wall_type", "1 2"},
-                 {"nonlinear_p_ref", "10000 666.666"},
-                 {"nonlinear_E_e", "340000 0"},
-                 {"nonlinear_E_c", "5000000 0"},
-                 {"nonlinear_epsilon_0", ".25 0"},
-                 {"nonlinear_epsilon_r", ".05 0"},
-                 {"nonlinear_venous_K", "0 1000"},
-                 {"nonlinear_venous_m", "0 10"},
-                 {"nonlinear_venous_n", "0 -1.5"}})
+                 {"r_d", ".005641895835 .007978845608"}})
             mesh << "SCALARS " << name << " double 1\nLOOKUP_TABLE default\n"
                  << values << '\n';
           mesh << "POINT_DATA 4\n";
@@ -61,7 +52,6 @@ test()
             << "subsection MetricFlowSystem<1, 3>\n"
             << " set Vtk file path for mesh input = terminal_connections.vtk\n"
             << " set Terminal connections CSV file = terminal_connections.csv\n"
-            << " set Wall model = Nonlinear mixed\n"
             << " set Outlet boundary condition type = RCR\n"
             << " set Number of global refinement = 0\n"
             << " set Finite element degree = 1\n"
@@ -104,13 +94,13 @@ test()
             cell->get_dof_indices(indices);
             for (unsigned int k = 0; k < indices.size(); ++k)
               if (cell->get_fe().system_to_component_index(k).first == 0)
-                invalid_trial(indices[k]) = 100 * flow.vessel_map.at(0).a_d;
+                invalid_trial(indices[k]) = -flow.vessel_map.at(0).a_d;
           }
       invalid_trial.compress(VectorOperation::insert);
       AssertThrow(
         !flow.has_admissible_wall_states(invalid_trial),
         ExcMessage(
-          "Non-hyperbolic trial must be rejected collectively, including empty ranks."));
+          "Negative trial area must be rejected collectively, including empty ranks."));
       flow.initialize_trace_unknowns(y, 0.);
       for (const auto &cell : flow.dof_handler_.active_cell_iterators())
         if (cell->is_locally_owned())
@@ -280,7 +270,7 @@ test()
               AssertThrow(
                 std::abs(pressure - expected) < 1e-7,
                 ExcMessage(
-                  "Nonlinear inverse did not recover the analytical graph pressure."));
+                  "Tube-law inverse did not recover the analytical graph pressure."));
             }
         }
       flow.check_mass_conservation(y, 0.);

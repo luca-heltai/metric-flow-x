@@ -492,11 +492,6 @@ namespace MetricFlowX
             if (!initial_output_seen)
               ++ic_residual_calls;
             problem.poll_ida_internal_step(ida, false, true);
-            // An inadmissible Newton trial is recoverable: IDA can shorten
-            // the step. Check collectively before any rank enters assembly.
-            if (problem.wall_model != "Square root" &&
-                !problem.has_admissible_wall_states(y))
-              return 1;
             problem.assemble_residual(t, y, ydot, res);
             return 0;
           };
@@ -516,9 +511,6 @@ namespace MetricFlowX
               ++ic_jacobian_setups;
             ++problem.ida_jacobian_evaluations;
             TimerOutput::Scope ts(problem.computing_timer, "setup_jacobian");
-            if (problem.wall_model != "Square root" &&
-                !problem.has_admissible_wall_states(y))
-              return 1;
             problem.assemble_jacobian(t, y, ydot, alpha);
             problem.ensure_linear_system_matrix();
             problem.linear_system_matrix.copy_from(problem.jacobian_matrix);

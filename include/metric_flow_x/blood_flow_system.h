@@ -34,7 +34,6 @@
 
 #include <metric_flow_x/compatibility/fully_distributed_tria.h>
 #include <metric_flow_x/config.h>
-#include <metric_flow_x/wall_law.h>
 // Include only the backend selected when the library was built.
 #ifdef METRIC_FLOW_X_WITH_PETSC
 #  include <deal.II/lac/petsc_precondition.h>
@@ -370,23 +369,41 @@ namespace MetricFlowX
 
     struct VesselProperties
     {
-      double  a0                = 0.0;
-      double  r_d               = 0.0;
-      double  a_d               = 0.0;
-      double  E                 = 0.0;
-      double  h_wall            = 0.0;
-      double  p_d               = 0.0;
-      double  p0                = 0.0;
-      double  L                 = 0.0;
-      double  r_in              = 0.0;
-      double  r_out             = 0.0;
-      double  dynamic_viscosity = 0.0; // Pa s; optional per-vessel VTK value
-      WallLaw wall;
+      double a0                = 0.0;
+      double r_d               = 0.0;
+      double a_d               = 0.0;
+      double E                 = 0.0;
+      double h_wall            = 0.0;
+      double p_d               = 0.0;
+      double p0                = 0.0;
+      double L                 = 0.0;
+      double r_in              = 0.0;
+      double r_out             = 0.0;
+      double dynamic_viscosity = 0.0; // Pa s; optional per-vessel VTK value
+      // Retain the serialized shape of older square-root checkpoints.
+      struct CheckpointWall
+      {
+        template <class Archive>
+        void
+        serialize(Archive &archive, const unsigned int)
+        {
+          int      type = 0;
+          archive &type;
+          AssertThrow(type == 0,
+                      dealii::ExcMessage("Unsupported checkpoint wall model."));
+          for (unsigned int i = 0; i < 9; ++i)
+            {
+              double   coefficient = 0.;
+              archive &coefficient;
+            }
+        }
+      };
 
       template <class Archive>
       void
       serialize(Archive &archive, const unsigned int)
       {
+        CheckpointWall wall;
         archive &a0 &r_d &a_d &E &h_wall &p_d &p0 &L &r_in &r_out
           &dynamic_viscosity &wall;
       }
@@ -666,7 +683,7 @@ namespace MetricFlowX
     maximum_mach_numbers(const VectorType &state);
 
     /** Collective domain check for a trial state before IDA assembly.
-     * Rejects nonfinite unknowns, nonpositive areas and non-hyperbolic Nonlinear
+     * Rejects nonfinite unknowns, nonpositive areas and non-hyperbolic
      * states at cell quadrature points and both cell/trace face states.
      */
     bool
@@ -756,10 +773,9 @@ namespace MetricFlowX
      * interpolated linearly in arc length between r_in and r_out of the
      * cell's vessel (the vessel a_d when no taper is given). Every wall law
      * is evaluated relative to this area: the square-root law gives the
-     * transmural pressure p0 + p_d at A = a_d(x), and the Nonlinear laws use it as
-     * their reference area. VesselProperties::a0 does not enter the flow
-     * equations; couplings that need the wall reference configuration should
-     * use this function, not a0.
+     * transmural pressure p0 + p_d at A = a_d(x). VesselProperties::a0 does not
+     * enter the flow equations; couplings that need the wall reference
+     * configuration should use this function, not a0.
      *
      * cell is a locally owned or ghost cell of dof_handler(). Requires a set-up
      * object, including one restored by load_checkpoint().
@@ -893,8 +909,8 @@ namespace MetricFlowX
     derivative_jacobian_matrix() const;
 
     /** Return the immutable owner of the current derivative Jacobian version.
-     * A retained owner remains unchanged across state-dependent viscoelastic
-     * reassembly and sparsity rebuilds. Copy-on-write detachment is collective:
+     * A retained owner remains unchanged across sparsity rebuilds.
+     * Copy-on-write detachment is collective:
      * if any rank retains its current version, every rank detaches before
      * writing. Retain the owner on every rank when using the distributed matrix
      * collectively.
@@ -1490,58 +1506,15 @@ namespace MetricFlowX
     // continuity  p_L(A) + rho/2 U^2 = p_R(A) + rho/2 U^2.  detect_junctions()
     // checks this and refuses to demote, with a warning, when the laws differ.
     // ----------------------------------------------------------------------
-    std::string                           wall_model        = "Square root";
-    bool                                  viscoelastic_wall = false;
-    std::map<std::string, Vector<double>> wall_input;
-
-    double
-    viscous_pressure(
-      const VectorType                                               &y,
-      const VectorType                                               &ydot,
-      const typename DoFHandler<dim, spacedim>::active_cell_iterator &cell,
-      const Point<spacedim> &point) const
-    {
-      if (!viscoelastic_wall)
-        return 0.;
-      std::vector<types::global_dof_index> indices(
-        cell->get_fe().n_dofs_per_cell());
-      cell->get_dof_indices(indices);
-      const auto delta = cell->vertex(1) - cell->vertex(0);
-      Point<dim> xi;
-      xi[0] =
-        std::clamp(((point - cell->vertex(0)) * delta) / delta.norm_square(),
-                   0.,
-                   1.);
-      double area = 0., rate = 0.;
-      for (unsigned int i = 0; i < indices.size(); ++i)
-        if (cell->get_fe().system_to_component_index(i).first == 0)
-          {
-            const double phi = cell->get_fe().shape_value(i, xi);
-            area += phi * y(indices[i]);
-            rate += phi * ydot(indices[i]);
-          }
-      return vessel_map.at(cell->material_id())
-               .wall.viscosity(area, compute_a_d_at_point(cell, point)) *
-             rate;
-    }
-
-    void
-    assemble_viscous_wall(const VectorType    &y,
-                          const VectorType    &ydot,
-                          std::vector<double> *residual,
-                          MatrixType          *matrix,
-                          const bool           derivative);
-
+    std::string wall_model        = "Square root";
+    bool        viscoelastic_wall = false;
     double
     compute_invariant(const double       A,
                       const unsigned int vid,
                       const double       reference_area) const
     {
-      const auto &vp = vessel_map.at(vid);
-      if (vp.wall.type == WallLaw::Type::square_root)
-        return 4. * (compute_wave_speed(A, vid, reference_area) -
-                     compute_wave_speed(reference_area, vid, reference_area));
-      return vp.wall.invariant(A, reference_area, vp.h_wall, density);
+      return 4. * (compute_wave_speed(A, vid, reference_area) -
+                   compute_wave_speed(reference_area, vid, reference_area));
     }
 
     double
@@ -1567,13 +1540,7 @@ namespace MetricFlowX
         return std::abs(x - y) <=
                1e-10 * std::max(1.0, std::max(std::abs(x), std::abs(y)));
       };
-      return A.wall.type == B.wall.type && eq(A.wall.ee, B.wall.ee) &&
-             eq(A.wall.ec, B.wall.ec) && eq(A.wall.epsilon0, B.wall.epsilon0) &&
-             eq(A.wall.epsilonr, B.wall.epsilonr) &&
-             eq(A.wall.stiffness, B.wall.stiffness) && eq(A.wall.m, B.wall.m) &&
-             eq(A.wall.n, B.wall.n) && eq(A.wall.km, B.wall.km) &&
-             eq(A.wall.reference_pressure, B.wall.reference_pressure) &&
-             eq(A.a0, B.a0) && eq(A.a_d, B.a_d) && eq(A.E, B.E) &&
+      return eq(A.a0, B.a0) && eq(A.a_d, B.a_d) && eq(A.E, B.E) &&
              eq(A.h_wall, B.h_wall) && eq(A.p0, B.p0) && eq(A.p_d, B.p_d) &&
              eq(A.r_in, B.r_in) && eq(A.r_out, B.r_out);
     }
@@ -1626,7 +1593,7 @@ namespace MetricFlowX
 
 
     // Only cell components (0,1) enter this fixed sparse block. Capacitor
-    // mass and state-dependent viscous terms are handled separately.
+    // mass terms are handled separately.
     MatrixType cell_mass_matrix_;
     // Non-null only while a coherent initial pair is being prepared.
     std::unique_ptr<MatrixType> initial_cell_mass_inverse_;
@@ -1900,9 +1867,7 @@ namespace MetricFlowX
       // This is the vessel tube/transmural law supplied by the network data.
       // The physical pressure used by assembly is this value plus the
       // prescribed external pressure, through compute_physical_pressure().
-      const auto &vpp = vessel_map.at(vid);
-      if (vpp.wall.type != WallLaw::Type::square_root)
-        return vpp.wall.elastic(A, a_d_local, vpp.h_wall).pressure;
+      const auto  &vpp  = vessel_map.at(vid);
       const double beta = vpp.beta_p;
       return vpp.p0 + beta / a_d_local * (std::sqrt(A) - std::sqrt(a_d_local)) +
              vpp.p_d;
@@ -1913,9 +1878,7 @@ namespace MetricFlowX
                                 const unsigned int vid,
                                 const double       a_d_local) const
     {
-      const auto &vpp = vessel_map.at(vid);
-      if (vpp.wall.type != WallLaw::Type::square_root)
-        return vpp.wall.elastic(A, a_d_local, vpp.h_wall).first;
+      const auto  &vpp    = vessel_map.at(vid);
       const double beta_p = vpp.beta_p;
       return beta_p / (2.0 * a_d_local * std::sqrt(std::max(A, 1e-30)));
     }
@@ -1926,9 +1889,6 @@ namespace MetricFlowX
                        const double       a_d_local) const
     {
       const double A_safe = std::max(A, minimum_positive_area_);
-      const auto  &vp     = vessel_map.at(vid);
-      if (vp.wall.type != WallLaw::Type::square_root)
-        return vp.wall.wave_speed(A_safe, a_d_local, vp.h_wall, density);
       return std::sqrt(A_safe / density *
                        compute_pressure_derivative(A_safe, vid, a_d_local));
     }
@@ -1939,13 +1899,6 @@ namespace MetricFlowX
                                   const double       a_d_local) const
     {
       const double A_safe = std::max(A, minimum_positive_area_);
-      const auto  &vp     = vessel_map.at(vid);
-      if (vp.wall.type != WallLaw::Type::square_root)
-        {
-          const auto p = vp.wall.elastic(A_safe, a_d_local, vp.h_wall);
-          return (p.first + A_safe * p.second) /
-                 (2. * density * compute_wave_speed(A_safe, vid, a_d_local));
-        }
       // The square-root tube law gives c(A) proportional to A^(1/4).
       return compute_wave_speed(A_safe, vid, a_d_local) * 0.5 / (2.0 * A_safe);
     }
@@ -2565,8 +2518,7 @@ namespace MetricFlowX
                         const double,
                         const bool enforce_tolerance = true);
 
-    void
-    correct_viscoelastic_initial_pair(VectorType &, VectorType &, const double);
+
 
     void
     ensure_linear_system_matrix();

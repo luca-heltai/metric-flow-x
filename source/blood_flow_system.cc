@@ -351,14 +351,12 @@ namespace MetricFlowX
                   Patterns::Double(0., 1.));
     add_parameter("Outlet boundary condition type", outlet_type);
     add_parameter("Vtk file path for mesh input", vtk_file_path);
-    add_parameter(
-      "Wall model",
-      wall_model,
-      "Square root (default), Nonlinear arterial, Nonlinear venous, or Nonlinear mixed; Nonlinear requires constitutive CELL_DATA arrays.");
-    add_parameter(
-      "Viscoelastic wall",
-      viscoelastic_wall,
-      "Add the Nonlinear Kelvin-Voigt pressure using nonlinear_K_m; supports native or IDA initialization.");
+    add_parameter("Wall model",
+                  wall_model,
+                  "Elastic square-root pressure-area relation.");
+    add_parameter("Viscoelastic wall",
+                  viscoelastic_wall,
+                  "Must be false for the square-root wall.");
     add_parameter(
       "Terminal parameter source",
       terminal_parameter_source,
@@ -480,15 +478,8 @@ namespace MetricFlowX
   void
   BloodFlowSystem<dim, spacedim>::finalize_parameter_initialization()
   {
-    AssertThrow(
-      wall_model == "Square root" || wall_model == "Nonlinear arterial" ||
-        wall_model == "Nonlinear venous" || wall_model == "Nonlinear mixed",
-      ExcMessage(
-        "Wall model must be Square root, Nonlinear arterial, Nonlinear venous, or Nonlinear mixed."));
-    AssertThrow(
-      !viscoelastic_wall || wall_model != "Square root",
-      ExcMessage(
-        "Viscoelastic wall requires an Nonlinear wall model and its nonlinear_K_m input field."));
+    AssertThrow(wall_model == "Square root" && !viscoelastic_wall,
+                ExcMessage("Select the elastic Square root wall model."));
     AssertThrow(std::isfinite(time_interval) && time_interval >= 0.0,
                 ExcMessage("Output time interval must be finite and "
                            "non-negative."));
@@ -663,38 +654,9 @@ namespace MetricFlowX
                                    v.L,
                                    v.r_in,
                                    v.r_out,
-                                   v.dynamic_viscosity,
-                                   static_cast<double>(v.wall.type),
-                                   v.wall.ee,
-                                   v.wall.ec,
-                                   v.wall.epsilon0,
-                                   v.wall.epsilonr,
-                                   v.wall.stiffness,
-                                   v.wall.m,
-                                   v.wall.n,
-                                   v.wall.reference_pressure,
-                                   v.wall.km})
-          {
-            valid = valid && std::isfinite(value);
-          }
-        if (v.wall.type == WallLaw::Type::square_root)
-          valid =
-            valid && wall_model == "Square root" && v.E > 0. && v.h_wall > 0.;
-        else if (v.wall.type == WallLaw::Type::artery)
-          valid =
-            valid &&
-            (wall_model == "Nonlinear arterial" || wall_model == "Nonlinear mixed") &&
-            v.wall.ee > 0. && v.wall.ec >= 0. && v.wall.epsilon0 >= 0. &&
-            v.wall.epsilonr > 0. && v.h_wall > 0. && v.wall.km >= 0.;
-        else if (v.wall.type == WallLaw::Type::vein ||
-                 v.wall.type == WallLaw::Type::dural_sinus)
-          valid =
-            valid &&
-            (wall_model == "Nonlinear venous" || wall_model == "Nonlinear mixed") &&
-            v.wall.stiffness > 0. && v.wall.m > 0. && v.wall.n <= 0. &&
-            v.wall.km >= 0.;
-        else
-          valid = false;
+                                   v.dynamic_viscosity})
+          valid = valid && std::isfinite(value);
+        valid = valid && v.E > 0. && v.h_wall > 0.;
       }
     for (const auto &[id, terminal] : physics.terminals)
       {
@@ -807,13 +769,6 @@ namespace MetricFlowX
         VesselPhysicalProperties value;
         static_cast<VesselProperties &>(value) = v;
         value.beta_p                           = compute_beta_p(v.E, v.h_wall);
-        if (v.wall.type != WallLaw::Type::square_root)
-          {
-            const double tangent = v.wall.elastic(v.a_d, v.a_d, v.h_wall).first;
-            AssertThrow(std::isfinite(tangent) && tangent > 0.,
-                        ExcMessage(
-                          "Non-hyperbolic in-memory reference state."));
-          }
         vessel_map.emplace(id, value);
       }
     rcr_map             = physics.terminals;
@@ -1580,139 +1535,6 @@ namespace MetricFlowX
           }
       }
 
-    wall_input.clear();
-    if (wall_model != "Square root")
-      {
-        const std::string context =
-          "Wall model " + wall_model + " in " + vtk_file_path + ": ";
-        const auto require_field = [&](const std::string &name) {
-          AssertThrow(vtk.has_cell_data(name),
-                      ExcMessage(context +
-                                 "missing required CELL_DATA array '" + name +
-                                 "'."));
-          vtk.read_cell_data(name, wall_input[name]);
-          AssertThrow(wall_input[name].size() == cell_vessel_ids.size(),
-                      ExcMessage(context + name +
-                                 " has the wrong number of entries."));
-        };
-        if (wall_model == "Nonlinear mixed")
-          require_field("nonlinear_wall_type");
-        else if (vtk.has_cell_data("nonlinear_wall_type"))
-          require_field("nonlinear_wall_type");
-        bool artery = false, vein = false;
-        for (unsigned int i = 0; i < cell_vessel_ids.size(); ++i)
-          {
-            const double type = wall_input.count("nonlinear_wall_type") ?
-                                  wall_input.at("nonlinear_wall_type")[i] :
-                                  (wall_model == "Nonlinear arterial" ? 1. : 2.);
-            AssertThrow(
-              type == 1. || type == 2. || type == 3.,
-              ExcMessage(
-                context +
-                "nonlinear_wall_type must be 1 (artery), 2 (vein), or 3 (dural sinus), cell " +
-                std::to_string(i)));
-            AssertThrow(wall_model != "Nonlinear arterial" || type == 1.,
-                        ExcMessage(context +
-                                   "venous cell supplied to arterial model."));
-            AssertThrow(wall_model != "Nonlinear venous" || type != 1.,
-                        ExcMessage(context +
-                                   "arterial cell supplied to venous model."));
-            artery |= type == 1.;
-            vein |= type != 1.;
-          }
-        require_field("nonlinear_p_ref");
-        if (artery)
-          for (const auto &name :
-               {"nonlinear_E_e", "nonlinear_E_c", "nonlinear_epsilon_0", "nonlinear_epsilon_r"})
-            require_field(name);
-        if (vein)
-          for (const auto &name :
-               {"nonlinear_venous_K", "nonlinear_venous_m", "nonlinear_venous_n"})
-            require_field(name);
-        if (viscoelastic_wall)
-          require_field("nonlinear_K_m");
-        std::map<unsigned int, unsigned int> first_cell;
-        for (unsigned int i = 0; i < cell_vessel_ids.size(); ++i)
-          {
-            const double id = cell_vessel_ids[i];
-            AssertThrow(
-              std::isfinite(id) && id >= 0. && id == std::floor(id) &&
-                id < std::numeric_limits<types::material_id>::max(),
-              ExcMessage(
-                context +
-                "vessel_id must be a nonnegative representable integer at cell " +
-                std::to_string(i)));
-            const auto [it, inserted] =
-              first_cell.emplace(static_cast<unsigned int>(id), i);
-            if (!inserted)
-              {
-                AssertThrow(
-                  cell_a_d[i] == cell_a_d[it->second],
-                  ExcMessage(
-                    context + "a_d differs between cells sharing vessel_id " +
-                    std::to_string(it->first) +
-                    "; split vessel IDs or use the supported taper arrays."));
-                const bool arterial =
-                  wall_input.count("nonlinear_wall_type") ?
-                    wall_input.at("nonlinear_wall_type")[i] == 1. :
-                    wall_model == "Nonlinear arterial";
-                AssertThrow(
-                  !arterial || cell_h_wall[i] == cell_h_wall[it->second],
-                  ExcMessage(
-                    context +
-                    "h_wall differs between arterial cells sharing vessel_id " +
-                    std::to_string(it->first) +
-                    "; use distinct vessel IDs for distinct wall thickness."));
-              }
-            if (!inserted)
-              for (const auto &[name, values] : wall_input)
-                AssertThrow(
-                  values[i] == values[it->second],
-                  ExcMessage(
-                    context + name +
-                    " differs between cells sharing vessel_id " +
-                    std::to_string(it->first) +
-                    "; use distinct vessel IDs for distinct wall properties."));
-            const auto value = [&](const std::string &name) {
-              const double x = wall_input.at(name)[i];
-              AssertThrow(std::isfinite(x),
-                          ExcMessage(context + name +
-                                     " is not finite at cell " +
-                                     std::to_string(i)));
-              return x;
-            };
-            const double type = wall_input.count("nonlinear_wall_type") ?
-                                  value("nonlinear_wall_type") :
-                                  (wall_model == "Nonlinear arterial" ? 1. : 2.);
-            AssertThrow(std::isfinite(cell_a_d[i]) && cell_a_d[i] > 0.,
-                        ExcMessage(context +
-                                   "a_d must be finite and positive."));
-            value("nonlinear_p_ref");
-            if (viscoelastic_wall)
-              AssertThrow(value("nonlinear_K_m") >= 0.,
-                          ExcMessage(context +
-                                     "nonlinear_K_m must be nonnegative."));
-            if (type == 1.)
-              AssertThrow(
-                value("nonlinear_E_e") > 0. && value("nonlinear_E_c") >= 0. &&
-                  value("nonlinear_epsilon_0") >= 0. &&
-                  value("nonlinear_epsilon_r") > 0. &&
-                  std::isfinite(cell_h_wall[i]) && cell_h_wall[i] > 0.,
-                ExcMessage(
-                  context +
-                  "arterial moduli, activation width, or wall thickness are invalid at cell " +
-                  std::to_string(i)));
-            else
-              AssertThrow(
-                value("nonlinear_venous_K") > 0. && value("nonlinear_venous_m") > 0. &&
-                  value("nonlinear_venous_n") <= 0.,
-                ExcMessage(
-                  context +
-                  "venous K and m must be positive and n nonpositive at cell " +
-                  std::to_string(i)));
-          }
-      }
-
     if (write_flow_regime_diagnostics)
       for (unsigned int i = 0; i < cell_a_d.size(); ++i)
         {
@@ -1931,8 +1753,7 @@ namespace MetricFlowX
             if (vessel_map.count(vid))
               continue;
 
-            const unsigned int data_index =
-              wall_model == "Square root" ? vid : i;
+            const unsigned int       data_index = vid;
             VesselPhysicalProperties vp;
             vp.a0     = cell_a0[data_index];
             vp.E      = cell_E[data_index];
@@ -1948,38 +1769,7 @@ namespace MetricFlowX
               (cell_r_in.size() > data_index) ? cell_r_in[data_index] : 0.0;
             vp.r_out =
               (cell_r_out.size() > data_index) ? cell_r_out[data_index] : 0.0;
-            vp.beta_p = compute_beta_p(vp.E, vp.h_wall);
-            if (wall_model != "Square root")
-              {
-                const unsigned int type =
-                  wall_input.count("nonlinear_wall_type") ?
-                    static_cast<unsigned int>(
-                      wall_input.at("nonlinear_wall_type")[i]) :
-                    (wall_model == "Nonlinear arterial" ? 1u : 2u);
-                vp.wall.type               = static_cast<WallLaw::Type>(type);
-                vp.wall.reference_pressure = wall_input.at("nonlinear_p_ref")[i];
-                vp.wall.km =
-                  viscoelastic_wall ? wall_input.at("nonlinear_K_m")[i] : 0.;
-                if (type == 1)
-                  {
-                    vp.wall.ee       = wall_input.at("nonlinear_E_e")[i];
-                    vp.wall.ec       = wall_input.at("nonlinear_E_c")[i];
-                    vp.wall.epsilon0 = wall_input.at("nonlinear_epsilon_0")[i];
-                    vp.wall.epsilonr = wall_input.at("nonlinear_epsilon_r")[i];
-                  }
-                else
-                  {
-                    vp.wall.stiffness = wall_input.at("nonlinear_venous_K")[i];
-                    vp.wall.m         = wall_input.at("nonlinear_venous_m")[i];
-                    vp.wall.n         = wall_input.at("nonlinear_venous_n")[i];
-                  }
-                AssertThrow(
-                  vp.wall.elastic(vp.a_d, vp.a_d, vp.h_wall).first > 0.,
-                  ExcMessage("Non-hyperbolic Nonlinear reference state in vessel " +
-                             std::to_string(vid)));
-              }
-
-
+            vp.beta_p       = compute_beta_p(vp.E, vp.h_wall);
             vessel_map[vid] = vp;
           }
       }
@@ -2390,7 +2180,7 @@ namespace MetricFlowX
                             terminal_connections_csv_file.empty())
       return;
     AssertThrow(
-      outlet_type == "RCR" && !viscoelastic_wall,
+      outlet_type == "RCR",
       ExcMessage(
         "Terminal connections require RCR boundaries and elastic walls."));
     std::vector<TerminalConnection> connections = input_terminal_connections;
@@ -3152,29 +2942,23 @@ namespace MetricFlowX
                                    mpi_communicator_);
     if (derivative_jacobian_matrix_has_retained_owners())
       derivative_jacobian_matrix_ = std::make_shared<MatrixType>();
-    if (viscoelastic_wall)
+    {
+      DynamicSparsityPattern derivative_dsp(n_total_dofs,
+                                            n_total_dofs,
+                                            locally_relevant_dofs_);
+      build_cell_mass_sparsity(derivative_dsp);
+      for (const auto &rcr : rcr_pc_dof)
+        if (locally_owned_dofs_.is_element(rcr.second))
+          derivative_dsp.add(rcr.second, rcr.second);
+      SparsityTools::distribute_sparsity_pattern(derivative_dsp,
+                                                 locally_owned_dofs_,
+                                                 mpi_communicator_,
+                                                 locally_relevant_dofs_);
       derivative_jacobian_matrix_->reinit(locally_owned_dofs_,
                                           locally_owned_dofs_,
-                                          dsp,
+                                          derivative_dsp,
                                           mpi_communicator_);
-    else
-      {
-        DynamicSparsityPattern derivative_dsp(n_total_dofs,
-                                              n_total_dofs,
-                                              locally_relevant_dofs_);
-        build_cell_mass_sparsity(derivative_dsp);
-        for (const auto &rcr : rcr_pc_dof)
-          if (locally_owned_dofs_.is_element(rcr.second))
-            derivative_dsp.add(rcr.second, rcr.second);
-        SparsityTools::distribute_sparsity_pattern(derivative_dsp,
-                                                   locally_owned_dofs_,
-                                                   mpi_communicator_,
-                                                   locally_relevant_dofs_);
-        derivative_jacobian_matrix_->reinit(locally_owned_dofs_,
-                                            locally_owned_dofs_,
-                                            derivative_dsp,
-                                            mpi_communicator_);
-      }
+    }
     linear_system_matrix.clear();
     linear_system_matrix_is_initialized_ = false;
 
@@ -3347,13 +3131,7 @@ namespace MetricFlowX
 
             const types::boundary_id bid = cell->face(f)->boundary_id();
             if (bid != 0 && rcr_map.count(bid))
-              terminal_Pc_storage.try_emplace(
-                bid,
-                vessel_map.at(vid).wall.type == WallLaw::Type::square_root ?
-                  vessel_map.at(vid).p_d :
-                  compute_pressure_value(compute_a_d_at_face(cell, f),
-                                         vid,
-                                         compute_a_d_at_face(cell, f)));
+              terminal_Pc_storage.try_emplace(bid, vessel_map.at(vid).p_d);
           }
       }
   }
@@ -3431,13 +3209,7 @@ namespace MetricFlowX
             if (pit == rcr_pc_dof.end())
               continue;
 
-            dst(pit->second) =
-              vessel_map.at(cell->material_id()).wall.type ==
-                  WallLaw::Type::square_root ?
-                vessel_map.at(cell->material_id()).p_d :
-                compute_pressure_value(compute_a_d_at_face(cell, f),
-                                       cell->material_id(),
-                                       compute_a_d_at_face(cell, f));
+            dst(pit->second) = vessel_map.at(cell->material_id()).p_d;
           }
       }
 
@@ -3747,10 +3519,7 @@ namespace MetricFlowX
                                                 const VectorType &sol,
                                                 const VectorType *ydot)
   {
-    AssertThrow(
-      !viscoelastic_wall || ydot != nullptr,
-      ExcMessage(
-        "Viscoelastic pressure output requires the state derivative."));
+    (void)ydot;
     if (!output_terminal_csv_file.empty())
       {
         using Row = std::pair<unsigned int, std::vector<std::string>>;
@@ -3775,10 +3544,7 @@ namespace MetricFlowX
                                                   compute_a_d_at_face(cell, f),
                                                   t,
                                                   cell->face(f)->center(),
-                                                  cell->id()) +
-                        (ydot ? viscous_pressure(
-                                  sol, *ydot, cell, cell->face(f)->center()) :
-                                0.);
+                                                  cell->id());
                       const auto        rcr = rcr_map.find(bid);
                       const std::string label =
                         sealed_terminal_ids.count(bid) ?
@@ -3870,8 +3636,7 @@ namespace MetricFlowX
                                       compute_a_d_at_point(cell, x_probe),
                                       t,
                                       x_probe,
-                                      cell->id()) +
-            (ydot ? viscous_pressure(sol, *ydot, cell, x_probe) : 0.);
+                                      cell->id());
           local_probe_rows.emplace_back(
             vid,
             std::vector<std::string>{csv_cell(t),
@@ -4253,8 +4018,7 @@ namespace MetricFlowX
        0.5 * (FUL_j + FUR_j) - 0.5 * alpha * (dU_R - dU_L)}};
     // State transmission retains the legacy frozen square-root penalty.
     // Flux transmission differentiates its active stabilization speed.
-    if (wall_model != "Square root" ||
-        interior_transmission == InteriorTransmission::flux)
+    if (interior_transmission == InteriorTransmission::flux)
       {
         const double dcL =
           compute_wave_speed_derivative(A_L, vid_L, ad_L) * dA_L;
@@ -5354,8 +5118,6 @@ namespace MetricFlowX
     // RCR capacitor rows: differential, written directly in M*ydot - R form.
     assemble_rcr_capacitor_equations(y_relevant, ydot, residual_values, t);
 
-    if (viscoelastic_wall)
-      assemble_viscous_wall(y, ydot, &residual_values, nullptr, false);
 
     for (const auto row : locally_owned_dofs_)
       residual(row) =
@@ -5963,8 +5725,6 @@ namespace MetricFlowX
       assemble_jacobian_trace_continuity_block();
     jacobian_matrix *= -1.0;
     jacobian_matrix.compress(VectorOperation::insert);
-    if (viscoelastic_wall)
-      assemble_viscous_wall(y, ydot, nullptr, &jacobian_matrix, false);
     if (external_pressure_provider)
       add_external_pressure_state_jacobian(t,
                                            y,
@@ -5991,7 +5751,7 @@ namespace MetricFlowX
     (void)ydot;
     // Only the mesh mass matrices and terminal capacitances enter this block.
     // They change during setup or parameter reload, which invalidate the cache.
-    if (derivative_jacobian_is_current_ && !viscoelastic_wall)
+    if (derivative_jacobian_is_current_)
       return;
     // Retained immutable consumers keep the previous version alive. Rebuild
     // into a new owner before changing its values.
@@ -6010,9 +5770,6 @@ namespace MetricFlowX
         derivative_jacobian_matrix_->add(pc_dof, pc_dof, rcr_map.at(bid).C);
 
     derivative_jacobian_matrix_->compress(VectorOperation::add);
-    if (viscoelastic_wall)
-      assemble_viscous_wall(
-        y, ydot, nullptr, derivative_jacobian_matrix_.get(), true);
     derivative_jacobian_is_current_ = true;
   }
 
@@ -6049,7 +5806,7 @@ namespace MetricFlowX
   BloodFlowSystem<dim, spacedim>::derivative_jacobian_is_state_independent()
     const
   {
-    return !viscoelastic_wall;
+    return true;
   }
 
   template <int dim, int spacedim>
@@ -7073,9 +6830,6 @@ namespace MetricFlowX
                                                    VectorType       &p,
                                                    const double      t) const
   {
-    AssertThrow(!viscoelastic_wall,
-                ExcMessage(
-                  "Viscoelastic compute_pressure requires y and ydot."));
     compute_pressure_impl(y, p, t, nullptr);
   }
 
@@ -7089,9 +6843,6 @@ namespace MetricFlowX
   {
     AssertThrow(provider,
                 ExcMessage("An external-pressure provider cannot be empty."));
-    AssertThrow(!viscoelastic_wall,
-                ExcMessage(
-                  "Viscoelastic compute_pressure requires y and ydot."));
     compute_pressure_impl(y, p, t, &provider);
   }
 
@@ -7103,22 +6854,7 @@ namespace MetricFlowX
                                                    const double      t) const
   {
     compute_pressure_impl(y, p, t, nullptr);
-    if (!viscoelastic_wall)
-      return;
-    std::vector<types::global_dof_index> indices(
-      fe_collection_.max_dofs_per_cell());
-    for (const auto &cell : dof_handler_.active_cell_iterators())
-      if (cell->is_locally_owned())
-        {
-          indices.resize(cell->get_fe().n_dofs_per_cell());
-          cell->get_dof_indices(indices);
-          for (unsigned int i = 0; i < indices.size(); ++i)
-            if (cell->get_fe().system_to_component_index(i).first == 0)
-              p(indices[i]) =
-                p(indices[i]) +
-                viscous_pressure(y, ydot, cell, support_point(cell, i));
-        }
-    p.compress(VectorOperation::insert);
+    (void)ydot;
   }
 
   template <int dim, int spacedim>

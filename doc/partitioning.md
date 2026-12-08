@@ -103,6 +103,8 @@ clang-format 16.0.6, whitespace and path-naming checks pass. Sphinx builds the
 updated documentation with warnings treated as errors. Hosted CI on other
 library versions is separate from these local results.
 
+## Regression coverage
+
 The capacitor-ownership regression was first added to the original terminal
 connection test and run against the base revision at two ranks. It failed with
 `Capacitor must be owned by its terminal cell.` The updated test also checks

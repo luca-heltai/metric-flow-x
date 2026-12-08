@@ -239,9 +239,3 @@ as scalars, so field-backed providers need only evaluate locally relevant cells.
 contribution without replacing the installed provider. These interfaces
 support external multiphysics callers; the manuscript's standalone examples
 use zero prescribed surrounding pressure.
-
-## Optional nonlinear and viscoelastic walls
-
-The square-root law above is the default. See [Nonlinear wall models](wall_models.md)
-for optional arterial, venous and dural-sinus laws, their Kelvin–Voigt terms,
-parameter selection and changes to the implicit operators.

@@ -53,9 +53,7 @@ flow.initialize_consistent_state(y, ydot, 0.);
 
 These synthetic coefficients are not an organ calibration. The example uses
 `Wall model = Square root`, `Outlet boundary condition type = RCR`, and
-`Initial state source = rest`. Nonlinear input uses the existing `WallLaw` inside
-`VesselProperties`; its type must agree with the configured wall model and its
-reference state must have a finite positive tangent. No radius or physical
+`Initial state source = rest`. No radius or physical
 coefficient is clipped during transfer. The transient solver's area-domain
 requirements still apply to the supplied reference and evolved states.
 
@@ -102,8 +100,7 @@ $$
 
 where $\xi\in[0,1]$ is the arc-length coordinate along the vessel. Without taper
 data ($r_{\rm in}$ or $r_{\rm out}$ not positive) the vessel value `a_d` is used.
-The square-root law gives the transmural pressure $p_0+p_d$ at $A=a_d(x)$; the
-Nonlinear laws take $a_d(x)$ as the area of zero wall strain. A coupled wall is
+The square-root law gives the transmural pressure $p_0+p_d$ at $A=a_d(x)$. A coupled wall is
 therefore in the flow model's reference configuration at $A=a_d(x)$. This
 configuration is not stress free when the law's pressure there is nonzero, for
 example when $p_0+p_d\neq0$ in the square-root law.

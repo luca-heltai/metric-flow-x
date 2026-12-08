@@ -11,7 +11,7 @@ subsection Functions
 end
 
 subsection MetricFlowSystem<1, 3>
-  # Startup policy; see doc/transient_parameters.md.
+  # Startup policy documented in doc/transient_parameters.md.
   set Run mode = transient
   set Initial state source = rest
   set Initial condition policy = native

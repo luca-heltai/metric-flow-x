@@ -173,12 +173,7 @@ startup to fail rather than silently stepping below it:
 python3 tests/test_ida_progress.py --executable build/blood_flow
 ```
 
-## Wall-domain checks and nonlinear convergence
-
-For Nonlinear walls, residual and Jacobian callbacks reject trial states outside the
-positive-area, hyperbolic wall domain with a recoverable IDA return code. The
-`check_wall_domain` timer measures this check. At console depth greater than
-one, rejected non-hyperbolic trials identify their vessel and area ratio.
+## Nonlinear convergence
 
 `IDA parameters / Running parameters / Nonlinear convergence coefficient`
 controls the native IDA Newton convergence test independently of time-error
