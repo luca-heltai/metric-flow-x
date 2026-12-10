@@ -390,6 +390,35 @@ CSV/legacy residuals and both Jacobian blocks are regression-tested with one
 and two ranks. Rank-zero reading/distribution remains a profiling follow-up;
 each rank currently loads one dataset.
 
+### HDF5 tables
+
+Set any solver table path described as a `CSV file` to a name ending in
+`.h5` or `.hdf5` to use HDF5. The parameter names and default filenames
+stay the same. Input and output formats can be selected independently, and
+an empty optional output path still disables that table. HDF5 requires a
+deal.II build with HDF5 enabled.
+
+Each HDF5 file contains one table. Use a one-dimensional dataset at the
+file root for each column, with the same case-sensitive name and units as
+the CSV header. All columns in a table have the same length and entries at
+the same index form a row. A file supplied as input may be read-only.
+
+| Input parameter | HDF5 datasets |
+| --- | --- |
+| `Inflow CSV file` | `time_s`, `flow_m3_s` |
+| `Terminal parameters CSV file` | `boundary_id` and at least one of `R1`, `R2`, `C`, `label` |
+| `Terminal connections CSV file` | `boundary0`, `boundary1`, `resistance` |
+
+Boundary IDs are nonnegative integers. A NaN in an optional RCR column or
+an empty `label` entry keeps the default for that terminal. Use UTF-8 for
+labels.
+
+Solver output uses float64 for real values, int64 for counters and IDs, and
+UTF-8 strings for labels and timer sections. The root attribute `columns`
+lists the dataset names in CSV order, separated by newlines. Rank zero writes
+the output tables. IDA statistics and scaling timings append to existing
+tables with matching columns. Other tables start fresh, as they do with CSV.
+
 ### Tabulated inflow and terminal traces
 
 In `MetricFlowSystem<1, 3>`, set `Inflow CSV file` to a CSV containing the

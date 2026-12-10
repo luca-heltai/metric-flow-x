@@ -32,6 +32,7 @@
 #include <deal.II/lac/affine_constraints.h>
 #include <deal.II/lac/dynamic_sparsity_pattern.h>
 
+#include <metric_flow_x/io/table_output.h>
 #include <metric_flow_x/compatibility/fully_distributed_tria.h>
 #include <metric_flow_x/config.h>
 // Include only the backend selected when the library was built.
@@ -1199,7 +1200,7 @@ namespace MetricFlowX
     double                 capacitor_absolute_tolerance     = 1.0;
     bool                   write_flow_regime_diagnostics    = false;
     double                 mach_warning_threshold           = 0.8;
-    std::ofstream          flow_regime_log;
+    internal::TableOutput  flow_regime_log;
     std::set<unsigned int> mach_warning_active;
 
 
@@ -1667,14 +1668,14 @@ namespace MetricFlowX
     std::string   output_ida_internal_steps_csv_file = "ida_internal_steps.csv";
     std::string   output_scaling_timings_csv_file    = "scaling_timings.csv";
     std::string   output_flow_regime_csv_file        = "flow_regime.csv";
-    std::ofstream csv_terminal;
+    internal::TableOutput csv_terminal;
 
     // -----------------------------------------------------------------------
     // Midpoint probes are evaluated by their unique owning ranks and gathered
     // into one ordered CSV on rank zero. An empty filename disables probes;
     // an empty ID list selects all vessels.
     // -----------------------------------------------------------------------
-    std::ofstream             csv_vessel;
+    internal::TableOutput     csv_vessel;
     std::string               output_vessel_csv_file = "vessel_probes.csv";
     std::vector<unsigned int> vessel_probe_ids;
     // (vessel id, cell containing the vessel's arc-length midpoint, reference
@@ -1687,7 +1688,7 @@ namespace MetricFlowX
 
     // mass_conservation.csv state (rank 0 writes the file; every rank keeps
     // the running values because the reductions are collective).
-    mutable std::ofstream mass_log;
+    mutable internal::TableOutput mass_log;
     mutable double        mass_prev_volume = 0.0;
     mutable double        mass_prev_t      = 0.0;
     mutable double        mass_flow_scale  = 0.0;
@@ -1701,7 +1702,7 @@ namespace MetricFlowX
     // ida_step_history.csv state: cumulative counters seen at the previous
     // output, so each record can store the per-interval differences.
     std::vector<IDAOutputRecord>          ida_history;
-    std::ofstream                         ida_history_log;
+    internal::TableOutput                 ida_history_log;
     long int                              prev_nni                  = 0;
     long int                              prev_ncfn                 = 0;
     long int                              prev_netf                 = 0;
@@ -1716,7 +1717,7 @@ namespace MetricFlowX
     long int                              ida_linear_iterations    = 0;
     double        accepted_h_min = std::numeric_limits<double>::infinity();
     double        accepted_h_max = 0.;
-    std::ofstream ida_internal_log;
+    internal::TableOutput ida_internal_log;
     long int      is_prev_nst   = 0;
     long int      is_prev_nni   = 0;
     long int      is_prev_ncfn  = 0;

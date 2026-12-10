@@ -62,7 +62,7 @@
 #include <sstream>
 #include <type_traits>
 
-#include "rapidcsv.h"
+#include "io/table_input.h"
 
 namespace MetricFlowX
 {
@@ -70,6 +70,9 @@ namespace MetricFlowX
 
   namespace
   {
+    using internal::TableColumn;
+    using internal::TableOutput;
+    using ColumnType = TableColumn::Type;
     template <typename T>
     std::string
     csv_cell(const T &value)
@@ -101,13 +104,14 @@ namespace MetricFlowX
 
     template <typename... Values>
     void
-    csv_write_row(std::ostream &stream, const Values &...values)
+    write_table_row(TableOutput &table, const Values &...values)
     {
-      csv_write_record(stream, {csv_cell(values)...});
+      table.write({csv_cell(values)...});
     }
 
     std::string
-    prepare_csv_path(const std::string &directory, const std::string &filename)
+    prepare_table_path(const std::string &directory,
+                       const std::string &filename)
     {
       const auto path = std::filesystem::path(directory) / filename;
       if (path.has_parent_path())
@@ -119,7 +123,7 @@ namespace MetricFlowX
     // before any caller can enter its next collective.
     template <typename Action>
     void
-    collective_csv_action(const MPI_Comm communicator, const Action &action)
+    collective_table_action(const MPI_Comm communicator, const Action &action)
     {
       std::string error;
       try
@@ -135,18 +139,6 @@ namespace MetricFlowX
         AssertThrow(message.empty(), ExcMessage(message));
     }
 
-    std::ofstream
-    csv_append(const std::string              &filename,
-               const std::vector<std::string> &header)
-    {
-      const bool empty = !std::filesystem::exists(filename) ||
-                         std::filesystem::file_size(filename) == 0;
-      std::ofstream stream(filename, std::ios::app);
-      AssertThrow(stream, ExcMessage("Cannot open " + filename));
-      if (empty)
-        csv_write_record(stream, header);
-      return stream;
-    }
   } // namespace
 
   // ===========================================================================
@@ -310,7 +302,7 @@ namespace MetricFlowX
     add_parameter(
       "Output vessel CSV file",
       output_vessel_csv_file,
-      "One midpoint probe CSV relative to Output directory, or absolute. Empty disables vessel probes.");
+      "One midpoint probe table (.csv or .h5) relative to Output directory, or absolute. Empty disables vessel probes.");
     add_parameter(
       "Vessel probe IDs",
       vessel_probe_ids,
@@ -360,7 +352,7 @@ namespace MetricFlowX
     add_parameter(
       "Terminal parameter source",
       terminal_parameter_source,
-      "VTK preserves legacy mesh values; Parameters uses defaults and optional CSV overrides.",
+      "VTK preserves legacy mesh values; Parameters uses defaults and optional CSV or HDF5 overrides.",
       this->prm,
       Patterns::Selection("VTK|Parameters"));
     add_parameter("Terminal parameters CSV file", terminal_parameters_csv_file);
@@ -380,36 +372,36 @@ namespace MetricFlowX
     add_parameter(
       "Output terminal CSV file",
       output_terminal_csv_file,
-      "CSV path relative to Output directory, or absolute; empty disables terminal output.");
+      "Table path (.csv or .h5) relative to Output directory, or absolute; empty disables terminal output.");
 
     add_parameter(
       "Output network terminals CSV file",
       output_network_terminals_csv_file,
-      "CSV path relative to Output directory, or absolute; empty disables output.");
+      "Table path (.csv or .h5) relative to Output directory, or absolute; empty disables output.");
     add_parameter(
       "Output mass conservation CSV file",
       output_mass_conservation_csv_file,
-      "CSV path relative to Output directory, or absolute; empty disables output.");
+      "Table path (.csv or .h5) relative to Output directory, or absolute; empty disables output.");
     add_parameter(
       "Output IDA statistics CSV file",
       output_ida_statistics_csv_file,
-      "CSV path relative to Output directory, or absolute; empty disables output.");
+      "Table path (.csv or .h5) relative to Output directory, or absolute; empty disables output.");
     add_parameter(
       "Output IDA step history CSV file",
       output_ida_step_history_csv_file,
-      "CSV path relative to Output directory, or absolute; empty disables output.");
+      "Table path (.csv or .h5) relative to Output directory, or absolute; empty disables output.");
     add_parameter(
       "Output IDA internal steps CSV file",
       output_ida_internal_steps_csv_file,
-      "CSV path relative to Output directory, or absolute; empty disables output.");
+      "Table path (.csv or .h5) relative to Output directory, or absolute; empty disables output.");
     add_parameter(
       "Output scaling timings CSV file",
       output_scaling_timings_csv_file,
-      "CSV path relative to Output directory, or absolute; empty disables output.");
+      "Table path (.csv or .h5) relative to Output directory, or absolute; empty disables output.");
     add_parameter(
       "Output flow regime CSV file",
       output_flow_regime_csv_file,
-      "CSV path relative to Output directory, or absolute; empty disables output.");
+      "Table path (.csv or .h5) relative to Output directory, or absolute; empty disables output.");
 
     add_parameter(
       "Jacobian export file (Matrix Market)",
@@ -1125,27 +1117,25 @@ namespace MetricFlowX
     if (!write_flow_regime_diagnostics)
       return;
     const auto maxima = maximum_mach_numbers(state);
-    collective_csv_action(mpi_communicator_, [&]() {
+    collective_table_action(mpi_communicator_, [&]() {
       if (this_mpi_process == 0 && !output_flow_regime_csv_file.empty())
         {
           if (!flow_regime_log.is_open())
             {
               flow_regime_log.open(
-                prepare_csv_path(output_directory,
-                                 output_flow_regime_csv_file));
-              AssertThrow(flow_regime_log,
-                          ExcMessage("Cannot open flow regime CSV."));
-              csv_write_row(flow_regime_log,
-                            "time_s",
-                            "vessel_id",
-                            "max_abs_U_over_c");
+                prepare_table_path(output_directory,
+                                   output_flow_regime_csv_file),
+                {{"time_s", ColumnType::real},
+                 {"vessel_id", ColumnType::integer},
+                 {"max_abs_U_over_c", ColumnType::real}});
             }
           for (const auto &[id, peak] : maxima)
-            flow_regime_log << std::setprecision(17) << t << ',' << id << ','
-                            << peak << '\n';
+            if (flow_regime_log.is_hdf5())
+              write_table_row(flow_regime_log, t, id, peak);
+            else
+              flow_regime_log.csv_stream() << std::setprecision(17) << t << ','
+                                           << id << ',' << peak << '\n';
           flow_regime_log.flush();
-          AssertThrow(flow_regime_log.good(),
-                      ExcMessage("Cannot write flow regime CSV."));
         }
     });
     for (const auto &[id, peak] : maxima)
@@ -1411,9 +1401,13 @@ namespace MetricFlowX
       return result;
     rapidcsv::SeparatorParams separators(',', true);
     separators.mQuotedLinebreaks = true;
-    const rapidcsv::Document csv(terminal_parameters_csv_file,
-                                 rapidcsv::LabelParams(),
-                                 separators);
+    const auto csv = internal::read_table(terminal_parameters_csv_file,
+                                          {{"boundary_id", ColumnType::integer},
+                                           {"R1", ColumnType::real, true},
+                                           {"R2", ColumnType::real, true},
+                                           {"C", ColumnType::real, true},
+                                           {"label", ColumnType::text, true}},
+                                          separators);
     const auto               columns = csv.GetColumnNames();
     std::set<std::string>    column_names;
     for (const auto &name : columns)
@@ -2186,7 +2180,11 @@ namespace MetricFlowX
     std::vector<TerminalConnection> connections = input_terminal_connections;
     if (!in_memory_physics)
       {
-        rapidcsv::Document csv(terminal_connections_csv_file);
+        const auto csv =
+          internal::read_table(terminal_connections_csv_file,
+                               {{"boundary0", ColumnType::integer},
+                                {"boundary1", ColumnType::integer},
+                                {"resistance", ColumnType::real}});
         for (const auto &column : {"boundary0", "boundary1", "resistance"})
           AssertThrow(csv.GetColumnIdx(column) >= 0,
                       ExcMessage("Terminal connections CSV requires column " +
@@ -3338,7 +3336,7 @@ namespace MetricFlowX
     if (!output_directory.empty())
       std::filesystem::create_directories(output_directory);
 
-    close_csv_files();
+    collective_table_action(mpi_communicator_, [&]() { close_csv_files(); });
     mach_warning_active.clear();
     if (!write_solution_output)
       return;
@@ -3369,17 +3367,13 @@ namespace MetricFlowX
                                     output_terminal_csv_file;
               if (filename.has_parent_path())
                 std::filesystem::create_directories(filename.parent_path());
-              csv_terminal.open(filename);
-              AssertThrow(csv_terminal.good(),
-                          ExcMessage("Cannot open terminal CSV file: " +
-                                     output_terminal_csv_file));
-              csv_write_row(csv_terminal,
-                            "time_s",
-                            "pressure_Pa",
-                            "flow_m3_s",
-                            "boundary_id",
-                            "vessel_id",
-                            "label");
+              csv_terminal.open(filename.string(),
+                                {{"time_s", ColumnType::real},
+                                 {"pressure_Pa", ColumnType::real},
+                                 {"flow_m3_s", ColumnType::real},
+                                 {"boundary_id", ColumnType::integer},
+                                 {"vessel_id", ColumnType::integer},
+                                 {"label", ColumnType::text}});
             }
           catch (const std::exception &exception)
             {
@@ -3390,37 +3384,35 @@ namespace MetricFlowX
       }
     probe_targets.clear();
 
-    collective_csv_action(mpi_communicator_, [&]() {
+    collective_table_action(mpi_communicator_, [&]() {
       if (this_mpi_process == 0 && !output_network_terminals_csv_file.empty())
         {
-          std::ofstream terminals(
-            prepare_csv_path(output_directory,
-                             output_network_terminals_csv_file));
-          AssertThrow(terminals,
-                      ExcMessage("Cannot open network terminal metadata CSV."));
-          csv_write_row(terminals,
-                        "boundary_id",
-                        "vessel_id",
-                        "label",
-                        "R1",
-                        "R2",
-                        "C",
-                        "P_out",
-                        "P_out_is_time_dependent");
+          TableOutput terminals;
+          terminals.open(prepare_table_path(output_directory,
+                                            output_network_terminals_csv_file),
+                         {{"boundary_id", ColumnType::integer},
+                          {"vessel_id", ColumnType::integer},
+                          {"label", ColumnType::text},
+                          {"R1", ColumnType::real},
+                          {"R2", ColumnType::real},
+                          {"C", ColumnType::real},
+                          {"P_out", ColumnType::real},
+                          {"P_out_is_time_dependent", ColumnType::integer}});
           for (const auto &[vid, ids] : vessel_terminals)
             for (const auto id : ids)
               {
                 const auto &rcr = rcr_map.at(id);
-                csv_write_row(terminals,
-                              id,
-                              vid,
-                              rcr.label,
-                              rcr.R1,
-                              rcr.R2,
-                              rcr.C,
-                              rcr.P_out,
-                              !rcr.outlet_pressure_series.empty());
+                write_table_row(terminals,
+                                id,
+                                vid,
+                                rcr.label,
+                                rcr.R1,
+                                rcr.R2,
+                                rcr.C,
+                                rcr.P_out,
+                                !rcr.outlet_pressure_series.empty());
               }
+          terminals.close();
         }
     });
 
@@ -3434,21 +3426,17 @@ namespace MetricFlowX
                                std::to_string(value)));
         selected.insert(value);
       }
-    collective_csv_action(mpi_communicator_, [&]() {
+    collective_table_action(mpi_communicator_, [&]() {
       if (this_mpi_process == 0)
         {
-          csv_vessel.open(
-            prepare_csv_path(output_directory, output_vessel_csv_file));
-          AssertThrow(csv_vessel,
-                      ExcMessage("Cannot open vessel probe CSV: " +
-                                 output_vessel_csv_file));
-          csv_write_row(csv_vessel,
-                        "time_s",
-                        "vessel_id",
-                        "pressure_Pa",
-                        "flow_m3_s",
-                        "area_m2",
-                        "velocity_m_s");
+          csv_vessel.open(prepare_table_path(output_directory,
+                                             output_vessel_csv_file),
+                          {{"time_s", ColumnType::real},
+                           {"vessel_id", ColumnType::integer},
+                           {"pressure_Pa", ColumnType::real},
+                           {"flow_m3_s", ColumnType::real},
+                           {"area_m2", ColumnType::real},
+                           {"velocity_m_s", ColumnType::real}});
         }
     });
 
@@ -3585,13 +3573,17 @@ namespace MetricFlowX
                         });
               // Buffer one snapshot, preserving CSV quoting/precision while
               // avoiding a filesystem flush for each individual terminal.
-              std::ostringstream snapshot;
-              for (const auto &row : rows)
-                csv_write_record(snapshot, row.second);
-              csv_terminal << snapshot.str() << std::flush;
-              AssertThrow(csv_terminal.good(),
-                          ExcMessage("Cannot write terminal CSV file: " +
-                                     output_terminal_csv_file));
+              if (csv_terminal.is_hdf5())
+                for (const auto &row : rows)
+                  csv_terminal.write(row.second);
+              else
+                {
+                  std::ostringstream snapshot;
+                  for (const auto &row : rows)
+                    csv_write_record(snapshot, row.second);
+                  csv_terminal.csv_stream() << snapshot.str();
+                }
+              csv_terminal.flush();
             }
           catch (const std::exception &exception)
             {
@@ -3604,7 +3596,7 @@ namespace MetricFlowX
       return;
     using ProbeRow = std::pair<unsigned int, std::vector<std::string>>;
     std::vector<ProbeRow> local_probe_rows;
-    collective_csv_action(mpi_communicator_, [&]() {
+    collective_table_action(mpi_communicator_, [&]() {
       for (const auto &[vid, cell, xi] : probe_targets)
         {
           const Point<dim> xi_probe =
@@ -3649,7 +3641,7 @@ namespace MetricFlowX
     });
     const auto parts =
       Utilities::MPI::gather(mpi_communicator_, local_probe_rows, 0);
-    collective_csv_action(mpi_communicator_, [&]() {
+    collective_table_action(mpi_communicator_, [&]() {
       if (this_mpi_process == 0 && csv_vessel.is_open())
         {
           std::vector<ProbeRow> rows;
@@ -3659,9 +3651,8 @@ namespace MetricFlowX
             return a.first < b.first;
           });
           for (const auto &row : rows)
-            csv_write_record(csv_vessel, row.second);
+            csv_vessel.write(row.second);
           csv_vessel.flush();
-          AssertThrow(csv_vessel, ExcMessage("Cannot write vessel probe CSV."));
         }
     });
   }
@@ -7269,11 +7260,9 @@ namespace MetricFlowX
     const double rel_imbalance =
       std::abs(imbalance) / std::max(1e-12, mass_flow_scale);
 
-    if (this_mpi_process == 0 && mass_log.is_open())
-      {
-        csv_write_row(
-          mass_log, t, total_volume, dVdt, net_flux, imbalance, rel_imbalance);
-      }
+    if (mass_log.is_open())
+      write_table_row(
+        mass_log, t, total_volume, dVdt, net_flux, imbalance, rel_imbalance);
 
     // Two independent gates: relative-to-peak-flow AND an absolute floor, so
     // a genuine problem cannot hide behind either one.
@@ -7307,24 +7296,18 @@ namespace MetricFlowX
     mass_prev_t      = 0.0;
     mass_flow_scale  = 0.0;
 
-    if (mass_log.is_open())
+    collective_table_action(mpi_communicator_, [&]() {
       mass_log.close();
-    collective_csv_action(mpi_communicator_, [&]() {
       if (this_mpi_process == 0 && !output_mass_conservation_csv_file.empty())
         {
-          mass_log.open(prepare_csv_path(output_directory,
-                                         output_mass_conservation_csv_file),
-                        std::ios::trunc);
-          AssertThrow(mass_log,
-                      ExcMessage("Cannot open " +
-                                 output_mass_conservation_csv_file));
-          csv_write_row(mass_log,
-                        "t",
-                        "total_volume",
-                        "dVdt",
-                        "net_flux",
-                        "imbalance",
-                        "rel_imbalance");
+          mass_log.open(prepare_table_path(output_directory,
+                                           output_mass_conservation_csv_file),
+                        {{"t", ColumnType::real},
+                         {"total_volume", ColumnType::real},
+                         {"dVdt", ColumnType::real},
+                         {"net_flux", ColumnType::real},
+                         {"imbalance", ColumnType::real},
+                         {"rel_imbalance", ColumnType::real}});
         }
     });
 
@@ -7345,47 +7328,58 @@ namespace MetricFlowX
     prev_nre  = 0;
     prev_nls  = 0;
 
-    if (ida_history_log.is_open())
+    collective_table_action(mpi_communicator_, [&]() {
       ida_history_log.close();
-    collective_csv_action(mpi_communicator_, [&]() {
       if (this_mpi_process == 0 && !output_ida_step_history_csv_file.empty())
         {
           ida_history_log.open(
-            prepare_csv_path(output_directory,
-                             output_ida_step_history_csv_file),
-            std::ios::trunc);
-          AssertThrow(ida_history_log,
-                      ExcMessage("Cannot open " +
-                                 output_ida_step_history_csv_file));
-          ida_history_log
-            << "output_time,ida_time,steps_interval,steps_cumulative,"
-               "nonlin_iters_interval,nonlin_iters_cumulative,"
-               "nonlin_iters_per_step,nonlin_fails_interval,"
-               "err_test_fails_interval,residual_evals_interval,"
-               "lin_setups_interval,last_step_size,last_order,"
-               "nonlin_fails_cumulative,err_test_fails_cumulative,residual_evals_cumulative,"
-               "lin_setups_cumulative,jacobian_evals_cumulative,linear_solves_cumulative,"
-               "linear_iters_cumulative,min_step_size,max_step_size,step_extrema_available\n";
+            prepare_table_path(output_directory,
+                               output_ida_step_history_csv_file),
+            {{"output_time", ColumnType::real},
+             {"ida_time", ColumnType::real},
+             {"steps_interval", ColumnType::integer},
+             {"steps_cumulative", ColumnType::integer},
+             {"nonlin_iters_interval", ColumnType::integer},
+             {"nonlin_iters_cumulative", ColumnType::integer},
+             {"nonlin_iters_per_step", ColumnType::real},
+             {"nonlin_fails_interval", ColumnType::integer},
+             {"err_test_fails_interval", ColumnType::integer},
+             {"residual_evals_interval", ColumnType::integer},
+             {"lin_setups_interval", ColumnType::integer},
+             {"last_step_size", ColumnType::real},
+             {"last_order", ColumnType::integer},
+             {"nonlin_fails_cumulative", ColumnType::integer},
+             {"err_test_fails_cumulative", ColumnType::integer},
+             {"residual_evals_cumulative", ColumnType::integer},
+             {"lin_setups_cumulative", ColumnType::integer},
+             {"jacobian_evals_cumulative", ColumnType::integer},
+             {"linear_solves_cumulative", ColumnType::integer},
+             {"linear_iters_cumulative", ColumnType::integer},
+             {"min_step_size", ColumnType::real},
+             {"max_step_size", ColumnType::real},
+             {"step_extrema_available", ColumnType::integer}});
         }
     });
 
     is_prev_nst = is_prev_nni = is_prev_ncfn = is_prev_netf = is_prev_nls = 0;
     is_t_accepted = ida_parameters.initial_time;
 
-    if (ida_internal_log.is_open())
+    collective_table_action(mpi_communicator_, [&]() {
       ida_internal_log.close();
-    collective_csv_action(mpi_communicator_, [&]() {
       if (this_mpi_process == 0 && !output_ida_internal_steps_csv_file.empty())
         {
           ida_internal_log.open(
-            prepare_csv_path(output_directory,
-                             output_ida_internal_steps_csv_file),
-            std::ios::trunc);
-          AssertThrow(ida_internal_log,
-                      ExcMessage("Cannot open IDA internal steps CSV."));
-          ida_internal_log
-            << "step,t,h,order,nonlin_iters,nonlin_iters_cumulative,"
-               "nonlin_conv_fails,err_test_fails,jacobian_setups\n";
+            prepare_table_path(output_directory,
+                               output_ida_internal_steps_csv_file),
+            {{"step", ColumnType::integer},
+             {"t", ColumnType::real},
+             {"h", ColumnType::real},
+             {"order", ColumnType::integer},
+             {"nonlin_iters", ColumnType::integer},
+             {"nonlin_iters_cumulative", ColumnType::integer},
+             {"nonlin_conv_fails", ColumnType::integer},
+             {"err_test_fails", ColumnType::integer},
+             {"jacobian_setups", ColumnType::integer}});
         }
     });
   }
@@ -7443,12 +7437,26 @@ namespace MetricFlowX
       IDAGetCurrentTime(mem, &is_t_accepted);
 
     if (this_mpi_process == 0 && ida_internal_log.is_open())
-      ida_internal_log << nst << ',' << std::scientific << std::setprecision(12)
-                       << is_t_accepted << ',' << std::setprecision(6) << hlast
-                       << ',' << klast << ',' << (nni - is_prev_nni) << ','
-                       << nni << ',' << (ncfn - is_prev_ncfn) << ','
-                       << (netf - is_prev_netf) << ',' << (nls - is_prev_nls)
-                       << '\n';
+      {
+        if (ida_internal_log.is_hdf5())
+          write_table_row(ida_internal_log,
+                          nst,
+                          is_t_accepted,
+                          hlast,
+                          klast,
+                          nni - is_prev_nni,
+                          nni,
+                          ncfn - is_prev_ncfn,
+                          netf - is_prev_netf,
+                          nls - is_prev_nls);
+        else
+          ida_internal_log.csv_stream()
+            << nst << ',' << std::scientific << std::setprecision(12)
+            << is_t_accepted << ',' << std::setprecision(6) << hlast << ','
+            << klast << ',' << (nni - is_prev_nni) << ',' << nni << ','
+            << (ncfn - is_prev_ncfn) << ',' << (netf - is_prev_netf) << ','
+            << (nls - is_prev_nls) << '\n';
+      }
 
     is_prev_nst  = nst;
     is_prev_nni  = nni;
@@ -7546,7 +7554,7 @@ namespace MetricFlowX
     prev_nre  = nre;
     prev_nls  = nls;
 
-    if (this_mpi_process == 0 && ida_history_log.is_open())
+    if (ida_history_log.is_open())
       {
         const double iters_per_step =
           rec.steps_interval > 0 ?
@@ -7554,27 +7562,53 @@ namespace MetricFlowX
               static_cast<double>(rec.steps_interval) :
             0.0;
 
-        ida_history_log << std::scientific << std::setprecision(10)
-                        << rec.output_time << ',' << rec.ida_time << ','
-                        << rec.steps_interval << ',' << rec.steps_cumulative
-                        << ',' << rec.nonlin_iters_interval << ','
-                        << rec.nonlin_iters_cumulative << ','
-                        << std::setprecision(4) << iters_per_step << ','
-                        << rec.nonlin_fails_interval << ','
-                        << rec.err_test_fails_interval << ','
-                        << rec.residual_evals_interval << ','
-                        << rec.lin_setups_interval << ','
-                        << std::setprecision(6) << rec.last_step_size << ','
-                        << rec.last_order << ',' << rec.nonlin_fails_cumulative
-                        << ',' << rec.err_test_fails_cumulative << ','
-                        << rec.residual_evals_cumulative << ','
-                        << rec.lin_setups_cumulative << ','
-                        << rec.jacobian_evals_cumulative << ','
-                        << rec.linear_solves_cumulative << ','
-                        << rec.linear_iters_cumulative << ','
-                        << rec.minimum_step_size << ',' << rec.maximum_step_size
-                        << ',' << rec.step_extrema_available << '\n';
-        ida_history_log.flush();
+        if (ida_history_log.is_hdf5())
+          write_table_row(ida_history_log,
+                          rec.output_time,
+                          rec.ida_time,
+                          rec.steps_interval,
+                          rec.steps_cumulative,
+                          rec.nonlin_iters_interval,
+                          rec.nonlin_iters_cumulative,
+                          iters_per_step,
+                          rec.nonlin_fails_interval,
+                          rec.err_test_fails_interval,
+                          rec.residual_evals_interval,
+                          rec.lin_setups_interval,
+                          rec.last_step_size,
+                          rec.last_order,
+                          rec.nonlin_fails_cumulative,
+                          rec.err_test_fails_cumulative,
+                          rec.residual_evals_cumulative,
+                          rec.lin_setups_cumulative,
+                          rec.jacobian_evals_cumulative,
+                          rec.linear_solves_cumulative,
+                          rec.linear_iters_cumulative,
+                          rec.minimum_step_size,
+                          rec.maximum_step_size,
+                          rec.step_extrema_available);
+        else
+          {
+            ida_history_log.csv_stream()
+              << std::scientific << std::setprecision(10) << rec.output_time
+              << ',' << rec.ida_time << ',' << rec.steps_interval << ','
+              << rec.steps_cumulative << ',' << rec.nonlin_iters_interval << ','
+              << rec.nonlin_iters_cumulative << ',' << std::setprecision(4)
+              << iters_per_step << ',' << rec.nonlin_fails_interval << ','
+              << rec.err_test_fails_interval << ','
+              << rec.residual_evals_interval << ',' << rec.lin_setups_interval
+              << ',' << std::setprecision(6) << rec.last_step_size << ','
+              << rec.last_order << ',' << rec.nonlin_fails_cumulative << ','
+              << rec.err_test_fails_cumulative << ','
+              << rec.residual_evals_cumulative << ','
+              << rec.lin_setups_cumulative << ','
+              << rec.jacobian_evals_cumulative << ','
+              << rec.linear_solves_cumulative << ','
+              << rec.linear_iters_cumulative << ',' << rec.minimum_step_size
+              << ',' << rec.maximum_step_size << ','
+              << rec.step_extrema_available << '\n';
+            ida_history_log.flush();
+          }
       }
   }
 
@@ -7708,7 +7742,7 @@ namespace MetricFlowX
     const double wall_time =
       Utilities::MPI::max(solve_wall_time, mpi_communicator_);
 
-    collective_csv_action(mpi_communicator_, [&]() {
+    collective_table_action(mpi_communicator_, [&]() {
       if (this_mpi_process != 0 || output_ida_statistics_csv_file.empty())
         return;
 
@@ -7725,39 +7759,42 @@ namespace MetricFlowX
           static_cast<double>(nni) / static_cast<double>(n_outputs) :
           0.0;
 
-      auto csv = csv_append(prepare_csv_path(output_directory,
-                                             output_ida_statistics_csv_file),
-                            {"max_order",
-                             "wall_time",
-                             "n_steps",
-                             "n_err_test_fails",
-                             "n_nonlin_iters",
-                             "n_nonlin_conv_fails",
-                             "bdf1_steps",
-                             "bdf2_steps",
-                             "bdf3_steps",
-                             "bdf4_steps",
-                             "bdf5_steps",
-                             "n_outputs",
-                             "nonlin_iters_per_step",
-                             "steps_per_output",
-                             "nonlin_iters_per_output"});
-      csv_write_row(csv,
-                    ida_parameters.maximum_order,
-                    wall_time,
-                    nst,
-                    netf,
-                    nni,
-                    ncfn,
-                    bdf_steps[1],
-                    bdf_steps[2],
-                    bdf_steps[3],
-                    bdf_steps[4],
-                    bdf_steps[5],
-                    n_outputs,
-                    nonlin_iters_per_step,
-                    steps_per_output,
-                    nonlin_iters_per_output);
+      TableOutput table;
+      table.open(prepare_table_path(output_directory,
+                                    output_ida_statistics_csv_file),
+                 {{"max_order", ColumnType::integer},
+                  {"wall_time", ColumnType::real},
+                  {"n_steps", ColumnType::integer},
+                  {"n_err_test_fails", ColumnType::integer},
+                  {"n_nonlin_iters", ColumnType::integer},
+                  {"n_nonlin_conv_fails", ColumnType::integer},
+                  {"bdf1_steps", ColumnType::integer},
+                  {"bdf2_steps", ColumnType::integer},
+                  {"bdf3_steps", ColumnType::integer},
+                  {"bdf4_steps", ColumnType::integer},
+                  {"bdf5_steps", ColumnType::integer},
+                  {"n_outputs", ColumnType::integer},
+                  {"nonlin_iters_per_step", ColumnType::real},
+                  {"steps_per_output", ColumnType::real},
+                  {"nonlin_iters_per_output", ColumnType::real}},
+                 true);
+      write_table_row(table,
+                      ida_parameters.maximum_order,
+                      wall_time,
+                      nst,
+                      netf,
+                      nni,
+                      ncfn,
+                      bdf_steps[1],
+                      bdf_steps[2],
+                      bdf_steps[3],
+                      bdf_steps[4],
+                      bdf_steps[5],
+                      n_outputs,
+                      nonlin_iters_per_step,
+                      steps_per_output,
+                      nonlin_iters_per_output);
+      table.close();
     });
   }
 
@@ -7770,14 +7807,13 @@ namespace MetricFlowX
     const SUNDIALS::IDA<VectorType> &ida,
     const double                     solve_wall_time)
   {
-    close_csv_files();
-    if (mass_log.is_open())
-      mass_log.close();
-    if (ida_history_log.is_open())
-      ida_history_log.close();
     poll_ida_internal_step(ida, /*resync_time=*/true); // catch the last step
-    if (ida_internal_log.is_open())
+    collective_table_action(mpi_communicator_, [&]() {
+      close_csv_files();
+      mass_log.close();
+      ida_history_log.close();
       ida_internal_log.close();
+    });
     write_ida_statistics(ida, solve_wall_time);
   }
 
@@ -7795,15 +7831,20 @@ namespace MetricFlowX
     const auto summary = computing_timer.get_summary_data(
       TimerOutput::OutputData::total_wall_time);
 
-    collective_csv_action(mpi_communicator_, [&]() {
+    collective_table_action(mpi_communicator_, [&]() {
       if (this_mpi_process != 0 || output_scaling_timings_csv_file.empty())
         return;
 
-      auto csv = csv_append(prepare_csv_path(output_directory,
-                                             output_scaling_timings_csv_file),
-                            {"n_mpi_processes", "section", "wall_time"});
+      TableOutput table;
+      table.open(prepare_table_path(output_directory,
+                                    output_scaling_timings_csv_file),
+                 {{"n_mpi_processes", ColumnType::integer},
+                  {"section", ColumnType::text},
+                  {"wall_time", ColumnType::real}},
+                 true);
       for (const auto &entry : summary)
-        csv_write_row(csv, n_mpi_processes, entry.first, entry.second);
+        write_table_row(table, n_mpi_processes, entry.first, entry.second);
+      table.close();
     });
   }
 

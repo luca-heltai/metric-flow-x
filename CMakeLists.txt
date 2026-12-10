@@ -78,6 +78,7 @@ set(METRIC_FLOW_X_SOURCES
   source/inflow_series.cc
   source/steady_network.cc
   source/io/vtk_utils.cc
+  source/io/table_io.cc
   source/parsed_tools/constants.cc
   source/parsed_tools/function.cc
 )
