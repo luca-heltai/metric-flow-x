@@ -14,7 +14,7 @@ extern "C"
 }
 #endif
 
-#include "rapidcsv.h"
+#include "io/table_input.h"
 
 namespace MetricFlowX
 {
@@ -111,7 +111,11 @@ namespace MetricFlowX
       }
     if (!terminal_connections_csv_file.empty())
       {
-        const rapidcsv::Document csv(terminal_connections_csv_file);
+        const auto csv = internal::read_table(
+          terminal_connections_csv_file,
+          {{"boundary0", internal::TableColumn::Type::integer},
+           {"boundary1", internal::TableColumn::Type::integer},
+           {"resistance", internal::TableColumn::Type::real}});
         for (std::size_t row = 0; row < csv.GetRowCount(); ++row)
           {
             const auto a = csv.GetCell<types::boundary_id>("boundary0", row);

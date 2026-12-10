@@ -20,7 +20,7 @@ namespace MetricFlowX
     void
     read(const std::string &filename, const double period = 0.);
 
-    /** Read time_s and a named SI value column using the same CSV validation.
+    /** Read time_s and a named SI value column from a CSV or HDF5 table.
      * The two-argument overload continues to select flow_m3_s.
      */
     void
