@@ -1,11 +1,10 @@
 #include <metric_flow_x/inflow_series.h>
 
-#include <fstream>
 #include <locale>
 #include <set>
 #include <sstream>
 
-#include "rapidcsv.h"
+#include "io/table_input.h"
 
 namespace MetricFlowX
 {
@@ -28,12 +27,14 @@ namespace MetricFlowX
       throw std::invalid_argument(
         "Inflow period must be finite and nonnegative");
 
-    std::ifstream input(filename);
-    if (!input)
-      throw std::invalid_argument("Cannot read inflow CSV: " + filename);
     rapidcsv::SeparatorParams separators(',', true);
     separators.mQuotedLinebreaks = true;
-    const rapidcsv::Document csv(input, rapidcsv::LabelParams(), separators);
+    const auto csv =
+      internal::read_table(filename,
+                           {{"time_s", internal::TableColumn::Type::real},
+                            {value_column, internal::TableColumn::Type::real}},
+                           separators,
+                           /*require_csv_file=*/true);
     const auto               columns = csv.GetColumnNames();
     std::set<std::string>    names;
     for (const auto &name : columns)

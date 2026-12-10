@@ -3,6 +3,8 @@
 // The venous port is at face zero, so inward flow and its characteristic have
 // signs opposite to the arterial port. Exercise distant partitions and empty
 // ranks, check independent port balances and both implicit Jacobian blocks.
+#include <deal.II/base/hdf5.h>
+
 #include <metric_flow_x/blood_flow_system.h>
 
 #include "tests.h"
@@ -44,14 +46,30 @@ test()
                  {"P_out", "0 0 0 666.666"}})
             mesh << "SCALARS " << name << " double 1\nLOOKUP_TABLE default\n"
                  << values << '\n';
-          std::ofstream links("terminal_connections.csv");
-          links << "boundary0,boundary1,resistance\n1,2,1e9\n";
+          std::string connection_file = "terminal_connections.csv";
+#ifdef DEAL_II_WITH_HDF5
+          if (venous_capacitor)
+            {
+              connection_file = "terminal_connections.h5";
+              HDF5::File links(connection_file,
+                               HDF5::File::FileAccessMode::create);
+              links.write_dataset("boundary0", std::vector<unsigned int>{1});
+              links.write_dataset("boundary1", std::vector<unsigned int>{2});
+              links.write_dataset("resistance", std::vector<double>{1e9});
+            }
+          else
+#endif
+            {
+              std::ofstream links(connection_file);
+              links << "boundary0,boundary1,resistance\n1,2,1e9\n";
+            }
           std::ofstream prm("terminal_connections.prm");
           prm
             << "subsection Functions\n set Inflow function = 1e-6\nend\n"
             << "subsection MetricFlowSystem<1, 3>\n"
             << " set Vtk file path for mesh input = terminal_connections.vtk\n"
-            << " set Terminal connections CSV file = terminal_connections.csv\n"
+            << " set Terminal connections CSV file = " << connection_file
+            << '\n'
             << " set Outlet boundary condition type = RCR\n"
             << " set Number of global refinement = 0\n"
             << " set Finite element degree = 1\n"
