@@ -16,6 +16,7 @@ The following entries are registered by `BloodFlowSystem` in `include/metric_flo
 | `Output directory` | Directory prefix for generated output; empty means the current working directory. |
 | `Output time interval` | Positive finite values set the interval between written outputs; zero writes at every IDA callback. Positive intervals must be representable at the configured time scale. |
 | `Use direct solver` | Select MUMPS, serial UMFPACK for PETSc without MUMPS, or the Trilinos direct path; `false` selects GMRES+ILU. |
+| `PETSc options` | Entries added to the PETSc options database after the input is read, e.g. `-mat_mumps_icntl_20 0`. They override `PETSC_OPTIONS` for the same keys. Requires the PETSc backend; default empty. |
 | `Number of refinement cycles` | Number of solve/refinement cycles in `run()`. |
 | `Number of global refinement` | Initial global mesh refinement count. |
 | `Theta (penalty parameter)` | Interior penalty/stability parameter used by assembly. |
@@ -31,6 +32,7 @@ The following entries are registered by `BloodFlowSystem` in `include/metric_flo
 | `Partition junction weight` | Positive graph edge weight at shared mesh vertices; default 4. |
 | `Partition terminal connection weight` | Positive graph edge weight for each peripheral connection; default 1. |
 | `Partition imbalance tolerance` | Allowed maximum vertex-weight load excess over the mean; default 0.03. Atomic vessels can make this target infeasible. |
+| `Partition contiguous parts` | Ask METIS for connected parts when the vessel graph is connected; default `true`. On large trees contiguity can cost much balance; see [partitioning](partitioning.md). |
 | `Use junction mesh` | Select the mesh construction mode for network junctions. |
 | `Vtk file path for mesh input` | Legacy VTK network mesh read during setup. |
 

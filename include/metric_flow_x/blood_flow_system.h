@@ -1304,6 +1304,10 @@ namespace MetricFlowX
     void
     partition_vessels(Triangulation<dim, spacedim> &mesh) const;
 
+    // Insert `PETSc options` into the PETSc options database.
+    void
+    apply_petsc_options() const;
+
 #ifdef DEAL_II_WITH_METIS
     std::string mesh_partitioning = "graph";
 #else
@@ -1312,6 +1316,11 @@ namespace MetricFlowX
     unsigned int partition_junction_weight = 4;
     unsigned int partition_terminal_weight = 1;
     double       partition_imbalance       = 0.03;
+    // Ask METIS for connected parts when the vessel graph is connected.
+    bool partition_contiguous = true;
+
+    // Extra PETSc options database entries, e.g. MUMPS ICNTL settings.
+    std::string petsc_options;
 
 
     // -----------------------------------------------------------------------

@@ -349,6 +349,14 @@ namespace MetricFlowX
                   "Allowed maximum load excess relative to the mean.",
                   this->prm,
                   Patterns::Double(0., 1.));
+    add_parameter("Partition contiguous parts",
+                  partition_contiguous,
+                  "Ask METIS for connected parts (graph partitioning only). "
+                  "Contiguity can cost much balance on large trees.");
+    add_parameter("PETSc options",
+                  petsc_options,
+                  "Options added to the PETSc options database, e.g. "
+                  "'-mat_mumps_icntl_20 0'. PETSc backend only.");
     add_parameter("Outlet boundary condition type", outlet_type);
     add_parameter("Vtk file path for mesh input", vtk_file_path);
     add_parameter("Wall model",
@@ -438,6 +446,26 @@ namespace MetricFlowX
 
   template <int dim, int spacedim>
   void
+  BloodFlowSystem<dim, spacedim>::apply_petsc_options() const
+  {
+    if (petsc_options.find_first_not_of(" \t") == std::string::npos)
+      return;
+#ifdef METRIC_FLOW_X_WITH_PETSC
+    // Entries read later override earlier ones, including PETSC_OPTIONS.
+    const PetscErrorCode error =
+      PetscOptionsInsertString(nullptr, petsc_options.c_str());
+    AssertThrow(error == 0,
+                ExcMessage("PETSc rejected 'PETSc options': " + petsc_options));
+#else
+    AssertThrow(false,
+                ExcMessage("'PETSc options' requires the PETSc backend."));
+#endif
+  }
+
+
+
+  template <int dim, int spacedim>
+  void
   BloodFlowSystem<dim, spacedim>::initialize_params(
     const std::string &filename,
     const std::string &output_filename)
@@ -450,6 +478,7 @@ namespace MetricFlowX
                                   ParameterHandler::Short,
                                   this->prm,
                                   ParameterHandler::Short);
+    apply_petsc_options();
 
     std::string parameter_output_error;
     if (this_mpi_process == 0 && !output_filename.empty())

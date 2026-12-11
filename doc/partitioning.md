@@ -23,7 +23,10 @@ conductances. Setting both to one treats all graph adjacencies equally.
 
 METIS uses a fixed seed, four candidate cuts and minimum subdomain connectivity.
 Only rank zero runs the partitioner and broadcasts labels. The contiguous option
-is enabled when the complete graph is connected. A part connected through an
+is enabled when the complete graph is connected and `Partition contiguous parts`
+is `true` (the default). On large trees contiguity can dominate the balance: on
+the 200k-segment SVV tree with 16 ranks it gave 6,246 to 21,750 cells per rank,
+against 12,220 to 12,840 without it. A part connected through an
 arteria-vein peripheral link need not be connected along the physical vessels.
 Disconnected input graphs and indivisible heavy vessels limit attainable
 connectivity and balance. `Partition imbalance tolerance` defaults to 0.03 and
