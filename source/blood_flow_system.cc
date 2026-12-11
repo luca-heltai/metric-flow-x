@@ -1825,6 +1825,7 @@ namespace MetricFlowX
         if (s_min[vid] <= s_max[vid])
           vessel_s_bounds[vid] = std::make_pair(s_min[vid], s_max[vid]);
       }
+    build_vessel_tables();
 
     // Both boundary tables are replicated, so their union needs no reduction.
     terminal_boundary_ids = sealed_terminal_ids;
@@ -2401,30 +2402,25 @@ namespace MetricFlowX
   {
     AssertIndexRange(face_no, GeometryInfo<dim>::faces_per_cell);
 
-    Point<dim> unit_point;
-    unit_point[0] = static_cast<double>(face_no);
-
     std::vector<types::global_dof_index> dofs(cell->get_fe().n_dofs_per_cell());
     cell->get_dof_indices(dofs);
 
-    NumericalAreaFluxState state;
-    state.area_cell     = 0.0;
-    state.velocity_cell = 0.0;
+    const GhostedReadAccess<VectorType> y_values(y);
+    std::vector<double>                 local_values(dofs.size());
     for (unsigned int i = 0; i < dofs.size(); ++i)
-      {
-        state.area_cell +=
-          y(dofs[i]) * cell->get_fe().shape_value_component(i, unit_point, 0);
-        state.velocity_cell +=
-          y(dofs[i]) * cell->get_fe().shape_value_component(i, unit_point, 1);
-      }
+      local_values[i] = y_values(dofs[i]);
+
+    NumericalAreaFluxState state;
+    std::tie(state.area_cell, state.velocity_cell) =
+      cell_end_values(cell, face_no, local_values.data());
 
     const auto [area_trace_dof, velocity_trace_dof] =
       face_trace_dofs(dofs, face_no);
     Assert(area_trace_dof != numbers::invalid_dof_index &&
              velocity_trace_dof != numbers::invalid_dof_index,
            ExcInternalError());
-    state.area_trace     = y(area_trace_dof);
-    state.velocity_trace = y(velocity_trace_dof);
+    state.area_trace     = y_values(area_trace_dof);
+    state.velocity_trace = y_values(velocity_trace_dof);
     state.bn             = face_no == 1 ? 1.0 : -1.0;
     state.vessel_id      = cell->material_id();
     state.a_d            = compute_a_d_at_face(cell, face_no);
@@ -2988,6 +2984,167 @@ namespace MetricFlowX
     build_invariant_state_jacobian_matrix();
   }
 
+  template <int dim, int spacedim>
+  void
+  BloodFlowSystem<dim, spacedim>::build_vessel_tables()
+  {
+    const unsigned int n_vid =
+      vessel_map.empty() ? 0 : vessel_map.rbegin()->first + 1;
+    vessel_table_.assign(n_vid, nullptr);
+    for (const auto &[vid, vessel] : vessel_map)
+      vessel_table_[vid] = &vessel;
+    arc_bounds_table_.assign(n_vid, {0.0, 0.0});
+    has_arc_bounds_.assign(n_vid, false);
+    for (const auto &[vid, bounds] : vessel_s_bounds)
+      if (vid < n_vid)
+        {
+          arc_bounds_table_[vid] = bounds;
+          has_arc_bounds_[vid]   = true;
+        }
+  }
+
+  template <int dim, int spacedim>
+  void
+  BloodFlowSystem<dim, spacedim>::build_boundary_face_table()
+  {
+    // Same precedence as the closures in assemble_trace_boundary_equations().
+    boundary_face_table_.clear();
+    boundary_face_table_.reserve(boundary_faces.size());
+    for (const auto &face : boundary_faces)
+      {
+        BoundaryFaceInfo info;
+        info.boundary_id = face.cell->face(face.face_no)->boundary_id();
+        const auto bid   = info.boundary_id;
+
+        const auto rcr = rcr_map.find(bid);
+        if (rcr != rcr_map.end())
+          info.rcr = &rcr->second;
+        const auto port = terminal_ports.find(bid);
+        if (port != terminal_ports.end())
+          info.port = &port->second;
+        const auto links = terminal_links.find(bid);
+        info.linked      = links != terminal_links.end();
+        if (info.linked)
+          info.links = &links->second;
+        const auto pc = rcr_pc_dof.find(bid);
+        if (pc != rcr_pc_dof.end())
+          info.pc_dof = pc->second;
+        info.rcr_active = outlet_type == "RCR" && info.rcr != nullptr &&
+                          (info.rcr->R1 > 0.0 || info.rcr->R2 > 0.0);
+
+        if (outlet_type == "Dirichlet")
+          info.closure = BoundaryClosure::dirichlet;
+        else if (bid == 0)
+          info.closure = BoundaryClosure::inflow;
+        else if (sealed_terminal_ids.count(bid))
+          info.closure = BoundaryClosure::sealed;
+        else if (info.linked)
+          info.closure = BoundaryClosure::linked;
+        else if (info.rcr_active)
+          info.closure = BoundaryClosure::rcr;
+        else
+          info.closure = BoundaryClosure::reflection;
+        boundary_face_table_.push_back(info);
+      }
+  }
+
+  template <int dim, int spacedim>
+  bool
+  BloodFlowSystem<dim, spacedim>::rhs_is_zero() const
+  {
+    std::istringstream components(rhs_function.get_expression());
+    std::string        component;
+    while (std::getline(components, component, ';'))
+      {
+        const auto first = component.find_first_not_of(" \t");
+        if (first == std::string::npos)
+          return false;
+        const auto last    = component.find_last_not_of(" \t");
+        component          = component.substr(first, last - first + 1);
+        std::size_t parsed = 0;
+        try
+          {
+            if (std::stod(component, &parsed) != 0.0 ||
+                parsed != component.size())
+              return false;
+          }
+        catch (const std::exception &)
+          {
+            return false;
+          }
+      }
+    return true;
+  }
+
+  template <int dim, int spacedim>
+  void
+  BloodFlowSystem<dim, spacedim>::build_assembly_tables()
+  {
+    static_assert(dim == 1, "The assembly tables assume 1-D cells.");
+    // Same rule as the quadrature of the cell residual and Jacobian.
+    const QGauss<dim> quadrature(std::max(fe_degree, 1u) + 1);
+    cell_quadrature_points_.clear();
+    cell_quadrature_weights_.clear();
+    for (unsigned int q = 0; q < quadrature.size(); ++q)
+      {
+        cell_quadrature_points_.push_back(quadrature.point(q)[0]);
+        cell_quadrature_weights_.push_back(quadrature.weight(q));
+      }
+
+    end_shape_values_.clear();
+    for (unsigned int index = 0; index < fe_collection_.size(); ++index)
+      {
+        const auto    &fe = fe_collection_[index];
+        EndShapeValues table;
+        for (unsigned int i = 0; i < fe.n_dofs_per_cell(); ++i)
+          table.component.push_back(fe.system_to_component_index(i).first);
+        const unsigned int n_q = cell_quadrature_points_.size();
+        table.value.assign(fe.n_dofs_per_cell() * n_q, 0.0);
+        table.derivative.assign(fe.n_dofs_per_cell() * n_q, 0.0);
+        for (unsigned int i = 0; i < fe.n_dofs_per_cell(); ++i)
+          if (table.component[i] <= 1)
+            for (unsigned int q = 0; q < n_q; ++q)
+              {
+                Point<dim> xi;
+                xi[0]                    = cell_quadrature_points_[q];
+                const unsigned int c     = table.component[i];
+                table.value[i * n_q + q] = fe.shape_value_component(i, xi, c);
+                table.derivative[i * n_q + q] =
+                  fe.shape_grad_component(i, xi, c)[0];
+              }
+        for (unsigned int f = 0; f < 2; ++f)
+          {
+            Point<dim> end;
+            end[0] = static_cast<double>(f);
+            for (unsigned int i = 0; i < fe.n_dofs_per_cell(); ++i)
+              {
+                const unsigned int c = table.component[i];
+                if (c > 1)
+                  continue;
+                const double phi = fe.shape_value_component(i, end, c);
+                if (phi != 0.0)
+                  (c == 0 ? table.area : table.velocity)[f].emplace_back(i,
+                                                                         phi);
+              }
+          }
+        end_shape_values_.push_back(std::move(table));
+      }
+
+    const auto &fe = fe_collection_[0];
+    for (unsigned int f = 0; f < 2; ++f)
+      {
+        trace_dof_on_face_[f] = {numbers::invalid_unsigned_int,
+                                 numbers::invalid_unsigned_int};
+        for (unsigned int i = 0; i < fe.n_dofs_per_cell(); ++i)
+          {
+            const unsigned int c = fe.system_to_component_index(i).first;
+            if ((c == 2 || c == 3) && fe.has_support_on_face(i, f))
+              (c == 2 ? trace_dof_on_face_[f].first :
+                        trace_dof_on_face_[f].second) = i;
+          }
+      }
+  }
+
   // ============================================================================
   // setup_system
   // ============================================================================
@@ -3035,6 +3192,7 @@ namespace MetricFlowX
       ExcMessage(
         "A custom mesh with two capacitor terminals on one cell must be refined."));
     dof_handler_.distribute_dofs(fe_collection_);
+    build_assembly_tables();
 
     if (outlet_type == "RCR")
       AssertThrow(!terminal_boundary_ids.empty(),
@@ -3045,6 +3203,7 @@ namespace MetricFlowX
     build_rcr_dof_map();
     build_face_dof_map();
     setup_terminal_connections();
+    build_boundary_face_table();
 
     // ---- index sets ---------------------------------------------------------
     locally_owned_dofs_ = dof_handler_.locally_owned_dofs();
@@ -4054,219 +4213,158 @@ namespace MetricFlowX
   {
     TimerOutput::Scope timer(computing_timer, "assemble_cell_residuals");
 
-
-    const FEValuesExtractors::Scalar area_extractor(0);
-    const FEValuesExtractors::Scalar velocity_extractor(1);
-    const FEValuesExtractors::Scalar a_hat_extractor(2); // trace area
-    const FEValuesExtractors::Scalar u_hat_extractor(3); // trace velocity
-
-    const QGauss<dim>     quad_cell(std::max(fe_degree, 1u) + 1);
-    const QGauss<dim - 1> quad_face(std::max(fe_degree, 1u) + 1);
-
-    hp::FEValues<dim, spacedim>     hp_fev(fe_collection_,
-                                       hp::QCollection<dim>(quad_cell),
-                                       update_values | update_gradients |
-                                         update_quadrature_points |
-                                         update_JxW_values);
-    hp::FEFaceValues<dim, spacedim> hp_fef(fe_collection_,
-                                           hp::QCollection<dim - 1>(quad_face),
-                                           update_values | update_JxW_values |
-                                             update_normal_vectors |
-                                             update_quadrature_points);
-
-    rhs_function.set_time(t);
-
-    std::vector<double> A_h(quad_cell.size());
-    std::vector<double> U_h(quad_cell.size());
-    std::vector<double> Ah_q(quad_face.size());
-    std::vector<double> Uh_q(quad_face.size());
-    std::vector<double> Ahat_q(quad_face.size());
-    std::vector<double> Uhat_q(quad_face.size());
+    // 1-D cells are straight segments: x(xi) = v0 + xi (v1 - v0), JxW =
+    // w_q |v1 - v0|, b . grad(phi) = (d phi / d xi) / |v1 - v0|, and b . n =
+    // -1 at face 0 and +1 at face 1. Shape data come from the reference
+    // tables built in build_assembly_tables().
+    const unsigned int n_q      = cell_quadrature_points_.size();
+    const bool         zero_rhs = rhs_is_zero();
+    const bool         own_pressure_field =
+      static_cast<bool>(external_pressure_provider);
+    const bool any_pressure_field = provider != nullptr || own_pressure_field;
+    if (!zero_rhs)
+      rhs_function.set_time(t);
 
     const unsigned int  max_dofs = fe_collection_.max_dofs_per_cell();
     std::vector<double> local_values(max_dofs);
-    Vector<double>      cell_rhs(max_dofs);
+    std::vector<double> cell_rhs(max_dofs);
     std::vector<types::global_dof_index> ldofs(max_dofs);
 
     const double rho = density;
+
+    const GhostedReadAccess<VectorType> y_values(y_relevant);
+    OwnedWriteAccess<VectorType>        F_values(F);
 
     for (const auto &cell : dof_handler_.active_cell_iterators())
       {
         if (!cell->is_locally_owned())
           continue;
         const unsigned int n_dofs = cell->get_fe().n_dofs_per_cell();
-        local_values.resize(n_dofs);
-        cell_rhs.reinit(n_dofs);
+        const auto        &table  = end_shape_values_[cell->active_fe_index()];
 
-        const auto         cell_id = cell->id();
-        const unsigned int vid     = cell->material_id();
-        const double       eta = 2.0 * (friction_profile + 2.0) * numbers::PI *
-                           vessel_map.at(vid).dynamic_viscosity / rho;
-        hp_fev.reinit(cell);
-        const auto &fev = hp_fev.get_present_fe_values();
-
-        ldofs.resize(cell->get_fe().n_dofs_per_cell());
+        ldofs.resize(n_dofs);
         cell->get_dof_indices(ldofs);
-        local_values.resize(ldofs.size());
-        y_relevant.extract_subvector_to(ldofs, local_values);
+        local_values.resize(n_dofs);
+        for (unsigned int i = 0; i < n_dofs; ++i)
+          local_values[i] = y_values(ldofs[i]);
+        cell_rhs.assign(n_dofs, 0.0);
 
-        const auto &JxW = fev.get_JxW_values();
-
-        fev[area_extractor].get_function_values_from_local_dof_values(
-          local_values, A_h);
-        fev[velocity_extractor].get_function_values_from_local_dof_values(
-          local_values, U_h);
-
-        cell_rhs = 0;
+        const unsigned int vid = cell->material_id();
+        const double       eta = 2.0 * (friction_profile + 2.0) * numbers::PI *
+                           vessel_data(vid).dynamic_viscosity / rho;
+        const Point<spacedim>     v0    = cell->vertex(0);
+        const Tensor<1, spacedim> edge  = cell->vertex(1) - v0;
+        const double              h     = cell->vertex(1).distance(v0);
+        const double              inv_h = 1.0 / h;
 
         // ---- Volume integral
-        // --------------------------------------------------
-        for (unsigned int q = 0; q < quad_cell.size(); ++q)
+        for (unsigned int q = 0; q < n_q; ++q)
           {
-            const double A = std::max(A_h[q], minimum_positive_area_);
-            const double U = U_h[q];
-            const double P =
-              pressure_only ?
-                external_pressure(
-                  {t, fev.get_quadrature_points()[q], vid, cell->id()},
-                  provider) :
-                compute_physical_pressure(
-                  A,
-                  vid,
-                  compute_a_d_at_point(cell, fev.quadrature_point(q)),
-                  t,
-                  fev.get_quadrature_points()[q],
-                  cell_id);
-            const Tensor<1, spacedim> b = compute_directional_vector(cell);
+            const Point<spacedim> x   = v0 + cell_quadrature_points_[q] * edge;
+            double                A_q = 0.0, U_q = 0.0;
+            for (unsigned int i = 0; i < n_dofs; ++i)
+              if (table.component[i] == 0)
+                A_q += local_values[i] * table.value[i * n_q + q];
+              else if (table.component[i] == 1)
+                U_q += local_values[i] * table.value[i * n_q + q];
 
-            const double rhs_A =
-              rhs_function.value(fev.get_quadrature_points()[q], 0);
-            const double rhs_U =
-              rhs_function.value(fev.get_quadrature_points()[q], 1);
+            const double A = std::max(A_q, minimum_positive_area_);
+            const double U = U_q;
+            double       P;
+            if (pressure_only)
+              P = any_pressure_field ?
+                    external_pressure({t, x, vid, cell->id()}, provider) :
+                    0.0;
+            else
+              {
+                P =
+                  compute_pressure_value(A, vid, compute_a_d_at_point(cell, x));
+                if (own_pressure_field)
+                  P += external_pressure({t, x, vid, cell->id()});
+              }
+
+            const double rhs_A = zero_rhs ? 0.0 : rhs_function.value(x, 0);
+            const double rhs_U = zero_rhs ? 0.0 : rhs_function.value(x, 1);
+            const double JxW   = cell_quadrature_weights_[q] * h;
 
             for (unsigned int i = 0; i < n_dofs; ++i)
               {
-                const unsigned int comp =
-                  cell->get_fe().system_to_component_index(i).first;
+                const unsigned int comp = table.component[i];
+                const double       phi  = table.value[i * n_q + q];
+                const double b_grad_phi = table.derivative[i * n_q + q] * inv_h;
 
                 if (comp == 0 && !pressure_only)
-                  {
-                    cell_rhs(i) +=
-                      (rhs_A * fev[area_extractor].value(i, q) +
-                       A * U * (b * fev[area_extractor].gradient(i, q))) *
-                      JxW[q];
-                  }
+                  cell_rhs[i] += (rhs_A * phi + A * U * b_grad_phi) * JxW;
                 else if (comp == 1)
                   {
-                    const double phi_u = fev[velocity_extractor].value(i, q);
                     if (pressure_only)
-                      cell_rhs(i) +=
-                        (P / rho) *
-                        (b * fev[velocity_extractor].gradient(i, q)) * JxW[q];
+                      cell_rhs[i] += (P / rho) * b_grad_phi * JxW;
                     else
-                      cell_rhs(i) +=
-                        (rhs_U * phi_u +
-                         (0.5 * U * U + P / rho) *
-                           (b * fev[velocity_extractor].gradient(i, q)) -
-                         eta * U / A * phi_u) *
-                        JxW[q];
+                      cell_rhs[i] +=
+                        (rhs_U * phi + (0.5 * U * U + P / rho) * b_grad_phi -
+                         eta * U / A * phi) *
+                        JxW;
                   }
               }
           }
 
-        // ---- Face flux: interior cell value vs. global face trace
-        //
+        // ---- Face flux: interior cell value vs. this cell's face trace.
         // Interior and trace state sit at the same point, so both pressures
         // use the a_d of the face.
-
         for (unsigned int f = 0; f < GeometryInfo<dim>::faces_per_cell; ++f)
           {
-            hp_fef.reinit(cell, f);
-            const auto  &fef     = hp_fef.get_present_fe_values();
+            const auto [A_end, U_end] =
+              cell_end_values(cell, f, local_values.data());
+            const double A_in = std::max(A_end, minimum_positive_area_);
+            const double U_in = U_end;
+            const double A_hat =
+              std::max(local_values[trace_dof_on_face_[f].first],
+                       minimum_positive_area_);
+            const double U_hat   = local_values[trace_dof_on_face_[f].second];
             const double ad_face = compute_a_d_at_face(cell, f);
-            const auto  &normals = fef.get_normal_vectors();
-            const auto  &JxW     = fef.get_JxW_values();
+            const double bn      = f == 1 ? 1.0 : -1.0;
+            const double external_p =
+              any_pressure_field ?
+                external_pressure({t, cell->vertex(f), vid, cell->id()},
+                                  provider) :
+                0.0;
 
-            // Interior cell values at the face quadrature point
-            fef[area_extractor].get_function_values_from_local_dof_values(
-              local_values, Ah_q);
-            fef[velocity_extractor].get_function_values_from_local_dof_values(
-              local_values, Uh_q);
+            const auto [FA, FU] =
+              pressure_only ? numerical_external_pressure_flux(bn,
+                                                               bn,
+                                                               A_in,
+                                                               U_in,
+                                                               A_hat,
+                                                               U_hat,
+                                                               vid,
+                                                               vid,
+                                                               ad_face,
+                                                               ad_face,
+                                                               external_p,
+                                                               external_p) :
+                              numerical_flux(bn,
+                                             bn,
+                                             A_in,
+                                             U_in,
+                                             A_hat,
+                                             U_hat,
+                                             vid,
+                                             vid,
+                                             ad_face,
+                                             ad_face,
+                                             external_p,
+                                             external_p);
 
-            // Face-trace values: this cell's OWN (A_hat, U_hat) on
-            // face f, read with the same extractor idiom as the
-            // cell values.  For boundary faces and K>=3 junction
-            // half-faces this DOF *is* the unique/per-vessel trace;
-            // on an ordinary interior (or 2-way) face it is tied to
-            // the canonical side by the continuity rows, so the
-            // converged value is identical to the canonical one.
-            fef[a_hat_extractor].get_function_values_from_local_dof_values(
-              local_values, Ahat_q);
-            fef[u_hat_extractor].get_function_values_from_local_dof_values(
-              local_values, Uhat_q);
-
-            for (unsigned int q = 0; q < quad_face.size(); ++q)
-              {
-                const double A_in = std::max(Ah_q[q], minimum_positive_area_);
-                const double U_in = Uh_q[q];
-                const double A_hat =
-                  std::max(Ahat_q[q], minimum_positive_area_);
-                const double U_hat = Uhat_q[q];
-                const double bn =
-                  compute_tangent_normal_product(cell, normals[q]);
-                const Point<spacedim> &point = fef.get_quadrature_points()[q];
-                const double           external_p =
-                  external_pressure({t, point, vid, cell_id}, provider);
-
-                // numerical_flux designed for left/right states.
-                // In current implementation there is no physical
-                // neighbour cell on the other side so we are ;
-
-                const auto [FA, FU] =
-                  pressure_only ? numerical_external_pressure_flux(bn,
-                                                                   bn,
-                                                                   A_in,
-                                                                   U_in,
-                                                                   A_hat,
-                                                                   U_hat,
-                                                                   vid,
-                                                                   vid,
-                                                                   ad_face,
-                                                                   ad_face,
-                                                                   external_p,
-                                                                   external_p) :
-                                  numerical_flux(bn,
-                                                 bn,
-                                                 A_in,
-                                                 U_in,
-                                                 A_hat,
-                                                 U_hat,
-                                                 vid,
-                                                 vid,
-                                                 ad_face,
-                                                 ad_face,
-                                                 external_p,
-                                                 external_p);
-
-                for (unsigned int i = 0; i < n_dofs; ++i)
-                  {
-                    const unsigned int comp =
-                      cell->get_fe().system_to_component_index(i).first;
-                    if (comp >= 2)
-                      continue; // trace components carry no cell
-                                // flux
-                    cell_rhs(i) -=
-                      (comp == 0 ? FA : FU) * fef.shape_value(i, q) * JxW[q];
-                  }
-              }
+            for (const auto &[i, phi] : table.area[f])
+              cell_rhs[i] -= FA * phi;
+            for (const auto &[i, phi] : table.velocity[f])
+              cell_rhs[i] -= FU * phi;
           }
 
-        // ---- Scatter into global F
-        // -------------------------------------------
         // Every DoF of this FESystem is discontinuous, so all of `ldofs`
-        // belongs to this cell alone and is owned by this rank: no other rank
-        // contributes to these rows.
-        F.add(ldofs, cell_rhs);
+        // belongs to this cell alone and is owned by this rank.
+        for (unsigned int i = 0; i < n_dofs; ++i)
+          F_values.add(ldofs[i], cell_rhs[i]);
       }
   }
 
@@ -4500,19 +4598,9 @@ namespace MetricFlowX
                              "assemble_trace_boundary_equations");
 
 
-    const FEValuesExtractors::Scalar area_extractor(0);
-    const FEValuesExtractors::Scalar velocity_extractor(1);
-
     std::vector<types::global_dof_index> ldofs(
       fe_collection_.max_dofs_per_cell());
     std::vector<double> local_values(fe_collection_.max_dofs_per_cell());
-    std::vector<double> A_int_v(1), U_int_v(1);
-
-    const QGauss<dim - 1>           quad_face(1);
-    hp::FEFaceValues<dim, spacedim> hp_fef(fe_collection_,
-                                           hp::QCollection<dim - 1>(quad_face),
-                                           update_values |
-                                             update_quadrature_points);
 
     inflow_function.set_time(t);
     if (outlet_type == "Dirichlet")
@@ -4520,30 +4608,34 @@ namespace MetricFlowX
 
     const auto terminal_pressures = terminal_external_pressures(t, provider);
 
-    for (const auto &face : boundary_faces)
+    const GhostedReadAccess<VectorType> y_values(y);
+    const GhostedReadAccess<VectorType> y_relevant_values(y_relevant);
+    OwnedWriteAccess<VectorType>        F_values(F);
+    // See assemble_trace_junction_equations().
+    const bool reuse_states = &y == &y_relevant;
+
+    AssertDimension(boundary_face_table_.size(), boundary_faces.size());
+    for (unsigned int k = 0; k < boundary_faces.size(); ++k)
       {
+        const auto        &face = boundary_faces[k];
+        const auto        &info = boundary_face_table_[k];
         const auto        &cell = face.cell;
         const unsigned int f    = face.face_no;
 
-        const types::boundary_id bid = cell->face(f)->boundary_id();
-        const unsigned int       vid = cell->material_id();
-
-        // Gather the interior state in coupled system numbering.
-        hp_fef.reinit(cell, f);
-        const auto            &fef   = hp_fef.get_present_fe_values();
-        const Point<spacedim> &point = fef.get_quadrature_points()[0];
+        const unsigned int vid = cell->material_id();
+        // The face quadrature point of a 1-D cell is its vertex.
+        const Point<spacedim> point = cell->vertex(f);
 
         if (pressure_only)
           {
-            if (terminal_links.count(bid))
+            if (info.linked)
               {
                 double pressure =
                   external_pressure({t, point, vid, cell->id()}, provider);
-                if (!rcr_pc_dof.count(bid))
+                if (info.pc_dof == numbers::invalid_dof_index)
                   {
                     double conductance = 0., weighted_pressure = 0.;
-                    for (const auto &[other, resistance] :
-                         terminal_links.at(bid))
+                    for (const auto &[other, resistance] : *info.links)
                       {
                         conductance += 1. / resistance;
                         if (!rcr_pc_dof.count(other))
@@ -4552,71 +4644,83 @@ namespace MetricFlowX
                       }
                     pressure -= weighted_pressure / conductance;
                   }
-                F(face.a_hat_dof) += pressure;
+                F_values.add(face.a_hat_dof, pressure);
               }
-            else if (outlet_type == "RCR" && rcr_map.count(bid) &&
-                     (rcr_map.at(bid).R1 > 0.0 || rcr_map.at(bid).R2 > 0.0))
-              F(face.a_hat_dof) +=
-                external_pressure({t, point, vid, cell->id()}, provider);
+            else if (info.rcr_active)
+              F_values.add(face.a_hat_dof,
+                           external_pressure({t, point, vid, cell->id()},
+                                             provider));
             continue;
           }
 
         ldofs.resize(cell->get_fe().n_dofs_per_cell());
         cell->get_dof_indices(ldofs);
         local_values.resize(ldofs.size());
-        y_relevant.extract_subvector_to(ldofs, local_values);
-        fef[area_extractor].get_function_values_from_local_dof_values(
-          local_values, A_int_v);
-        fef[velocity_extractor].get_function_values_from_local_dof_values(
-          local_values, U_int_v);
+        for (unsigned int j = 0; j < ldofs.size(); ++j)
+          local_values[j] = y_relevant_values(ldofs[j]);
+        const auto [A_cell, U_cell] =
+          cell_end_values(cell, f, local_values.data());
 
-        const double A_int     = std::max(A_int_v[0], minimum_positive_area_);
-        const double U_int     = U_int_v[0];
+        const double A_int     = std::max(A_cell, minimum_positive_area_);
+        const double U_int     = U_cell;
         const double a_d_local = compute_a_d_at_face(cell, f);
 
         // Current face trace (from trace block of y)
-        const double A_hat_cur = y(face.a_hat_dof);
-        const double U_hat_cur = y(face.u_hat_dof);
+        const double A_hat_cur = y_values(face.a_hat_dof);
+        const double U_hat_cur = y_values(face.u_hat_dof);
         const double A_hat     = std::max(A_hat_cur, minimum_positive_area_);
+        const auto   area_flux = [&]() {
+          const double bn = f == 1 ? 1.0 : -1.0;
+          return reuse_states ? numerical_flux(bn,
+                                               bn,
+                                               A_int,
+                                               U_int,
+                                               A_hat,
+                                               U_hat_cur,
+                                               vid,
+                                               vid,
+                                               a_d_local,
+                                               a_d_local)[0] :
+                                  numerical_area_flux(cell, f, y);
+        };
 
         double res_A = 0.0, res_U = 0.0;
 
-        if (outlet_type == "Dirichlet")
+        if (info.closure == BoundaryClosure::dirichlet)
           {
             res_A = A_hat_cur - exact_solution.value(point, 0);
             res_U = U_hat_cur - exact_solution.value(point, 1);
           }
-        else if (bid == 0) // inflow
+        else if (info.closure == BoundaryClosure::inflow)
           {
             const double Q_in = prescribed_inflow(t);
             const double W2_int =
               U_int - compute_invariant(A_int, vid, a_d_local);
 
-            res_A = numerical_area_flux(cell, f, y) + Q_in;
+            res_A = area_flux() + Q_in;
             res_U =
               (U_hat_cur - compute_invariant(A_hat, vid, a_d_local)) - W2_int;
           }
-        else if (sealed_terminal_ids.count(bid))
+        else if (info.closure == BoundaryClosure::sealed)
           {
             const double sign = f == 1 ? 1. : -1.;
-            res_A             = numerical_area_flux(cell, f, y);
+            res_A             = area_flux();
             res_U             = U_hat_cur +
                     sign * compute_invariant(A_hat, vid, a_d_local) - U_int -
                     sign * compute_invariant(A_int, vid, a_d_local);
           }
-        else if (terminal_links.count(bid))
+        else if (info.closure == BoundaryClosure::linked)
           {
-            const auto  &port     = terminal_ports.at(bid);
-            const double sign     = port.outward_sign;
-            const double Q        = numerical_area_flux(cell, f, y);
+            const double sign     = info.port->outward_sign;
+            const double Q        = area_flux();
             const double pressure = compute_physical_pressure(
               A_hat, vid, a_d_local, t, point, cell->id());
-            if (rcr_pc_dof.count(bid))
-              res_A = pressure - rcr_map.at(bid).R1 * Q - y(rcr_pc_dof.at(bid));
+            if (info.pc_dof != numbers::invalid_dof_index)
+              res_A = pressure - info.rcr->R1 * Q - y_values(info.pc_dof);
             else
               {
                 double conductance = 0., weighted_pressure = 0.;
-                for (const auto &[other, resistance] : terminal_links.at(bid))
+                for (const auto &[other, resistance] : *info.links)
                   {
                     conductance += 1. / resistance;
                     weighted_pressure +=
@@ -4629,20 +4733,18 @@ namespace MetricFlowX
                     sign * compute_invariant(A_hat, vid, a_d_local) - U_int -
                     sign * compute_invariant(A_int, vid, a_d_local);
           }
-        else if (outlet_type == "RCR" && rcr_map.count(bid) &&
-                 (rcr_map.at(bid).R1 > 0.0 || rcr_map.at(bid).R2 > 0.0))
-
+        else if (info.closure == BoundaryClosure::rcr)
           {
-            const auto  &rcr  = rcr_map.at(bid);
+            const auto  &rcr  = *info.rcr;
             const double sign = f == 1 ? 1. : -1.;
-            const double Q    = numerical_area_flux(cell, f, y);
+            const double Q    = area_flux();
             if (rcr.C > 0.0)
               {
                 // const double Pc =
                 // terminal_Pc_storage.at(bid); res_A =
                 //   compute_pressure_value(A_hat, vid,
                 //   a_d_local) - (rcr.R1 * Q + Pc);
-                const double Pc = y(rcr_pc_dof.at(bid));
+                const double Pc = y_values(info.pc_dof);
                 res_A           = compute_physical_pressure(
                           A_hat, vid, a_d_local, t, point, cell->id()) -
                         (rcr.R1 * Q + Pc);
@@ -4676,8 +4778,8 @@ namespace MetricFlowX
         // residual on add semantics for a single compress().
         Assert(locally_owned_dofs_.is_element(face.a_hat_dof),
                ExcInternalError());
-        F(face.a_hat_dof) += res_A;
-        F(face.u_hat_dof) += res_U;
+        F_values.add(face.a_hat_dof, res_A);
+        F_values.add(face.u_hat_dof, res_U);
       }
   }
 
@@ -4744,26 +4846,24 @@ namespace MetricFlowX
     if (junctions.empty())
       return;
 
-
-    const FEValuesExtractors::Scalar area_extractor(0);
-    const FEValuesExtractors::Scalar velocity_extractor(1);
-
-    const QGauss<dim - 1>           quad_face(1);
-    hp::FEFaceValues<dim, spacedim> hp_fef(fe_collection_,
-                                           hp::QCollection<dim - 1>(quad_face),
-                                           update_values);
-
     const double rho   = density;
     const double A_min = minimum_positive_area_;
 
     std::vector<types::global_dof_index> ldofs(
       fe_collection_.max_dofs_per_cell());
     std::vector<double> local_values(fe_collection_.max_dofs_per_cell());
-    std::vector<double> Av(1), Uv(1);
     std::vector<double> A_int, U_int, c0, W;
     std::vector<double> A_hat, U_hat, c_hat;
     std::vector<int>    s;
     std::vector<types::global_dof_index> a_idx, u_idx;
+    std::vector<double>                  a_d, area_flux;
+
+    const GhostedReadAccess<VectorType> y_values(y);
+    const GhostedReadAccess<VectorType> y_relevant_values(y_relevant);
+    OwnedWriteAccess<VectorType>        F_values(F);
+    // The area flux reads y, the cell states read y_relevant: identical in
+    // assemble_residual(), where both refer to the same vector.
+    const bool reuse_states = &y == &y_relevant;
 
     for (const auto &J : junctions)
       {
@@ -4780,6 +4880,8 @@ namespace MetricFlowX
         s.resize(K);
         a_idx.resize(K);
         u_idx.resize(K);
+        a_d.resize(K);
+        area_flux.resize(K);
 
         for (unsigned int i = 0; i < K; ++i)
           {
@@ -4787,22 +4889,20 @@ namespace MetricFlowX
             const unsigned int vid = hf.cell->material_id();
 
             // Gather the junction state in coupled system numbering.
-            hp_fef.reinit(hf.cell, hf.face_no);
-            const auto &fef = hp_fef.get_present_fe_values();
             ldofs.resize(hf.cell->get_fe().n_dofs_per_cell());
             hf.cell->get_dof_indices(ldofs);
             local_values.resize(ldofs.size());
-            y_relevant.extract_subvector_to(ldofs, local_values);
-            fef[area_extractor].get_function_values_from_local_dof_values(
-              local_values, Av);
-            fef[velocity_extractor].get_function_values_from_local_dof_values(
-              local_values, Uv);
+            for (unsigned int j = 0; j < ldofs.size(); ++j)
+              local_values[j] = y_relevant_values(ldofs[j]);
+            const auto [A_cell, U_cell] =
+              cell_end_values(hf.cell, hf.face_no, local_values.data());
 
-            A_int[i] = std::max(Av[0], A_min);
-            U_int[i] = Uv[0];
+            A_int[i] = std::max(A_cell, A_min);
+            U_int[i] = U_cell;
             s[i]     = hf.orientation; // +1 if junction is at face 1
                                        // (right end)
             const double a_d_face = compute_a_d_at_face(hf.cell, hf.face_no);
+            a_d[i]                = a_d_face;
             c0[i]                 = compute_wave_speed(a_d_face, vid, a_d_face);
 
             // Outgoing Riemann invariant from cell i toward the
@@ -4843,9 +4943,22 @@ namespace MetricFlowX
             a_idx[i] = a_hat_dof;
             u_idx[i] = u_hat_dof;
 
-            A_hat[i] = std::max(y(a_idx[i]), A_min);
-            U_hat[i] = y(u_idx[i]);
-            c_hat[i] = compute_wave_speed(A_hat[i], vid, a_d_face);
+            A_hat[i]        = std::max(y_values(a_idx[i]), A_min);
+            U_hat[i]        = y_values(u_idx[i]);
+            c_hat[i]        = compute_wave_speed(A_hat[i], vid, a_d_face);
+            const double bn = hf.face_no == 1 ? 1.0 : -1.0;
+            area_flux[i]    = reuse_states ?
+                                numerical_flux(bn,
+                                            bn,
+                                            A_int[i],
+                                            U_int[i],
+                                            A_hat[i],
+                                            U_hat[i],
+                                            vid,
+                                            vid,
+                                            a_d_face,
+                                            a_d_face)[0] :
+                                numerical_area_flux(hf.cell, hf.face_no, y);
           }
 
         if (pressure_only)
@@ -4865,8 +4978,9 @@ namespace MetricFlowX
                                        J.half_faces[i].cell->material_id(),
                                        J.half_faces[i].cell->id()},
                                       provider);
-                  F(u_idx[i - 1]) +=
-                    (external_pressure_0 - external_pressure_i) / rho;
+                  F_values.add(u_idx[i - 1],
+                               (external_pressure_0 - external_pressure_i) /
+                                 rho);
                 }
             continue;
           }
@@ -4883,17 +4997,14 @@ namespace MetricFlowX
           {
             double mass_res = 0.0;
             for (unsigned int i = 0; i < K; ++i)
-              mass_res += numerical_area_flux(J.half_faces[i].cell,
-                                              J.half_faces[i].face_no,
-                                              y);
-            F(a_idx[0]) += mass_res;
+              mass_res += area_flux[i];
+            F_values.add(a_idx[0], mass_res);
           }
 
         // (b) Total-head continuity: H_0 − H_i = 0 -> rows
         // u_idx[0..K−2]
         {
-          const double a_d0 =
-            compute_a_d_at_face(J.half_faces[0].cell, J.half_faces[0].face_no);
+          const double a_d0 = a_d[0];
           const double H0 =
             0.5 * gamma * U_hat[0] * U_hat[0] +
             compute_physical_pressure(A_hat[0],
@@ -4906,8 +5017,7 @@ namespace MetricFlowX
 
           for (unsigned int i = 1; i < K; ++i)
             {
-              const double a_di = compute_a_d_at_face(J.half_faces[i].cell,
-                                                      J.half_faces[i].face_no);
+              const double a_di = a_d[i];
               const double Hi =
                 0.5 * gamma * U_hat[i] * U_hat[i] +
                 compute_physical_pressure(A_hat[i],
@@ -4919,7 +5029,7 @@ namespace MetricFlowX
                   rho;
 
               if (locally_owned_dofs_.is_element(u_idx[i - 1]))
-                F(u_idx[i - 1]) += H0 - Hi;
+                F_values.add(u_idx[i - 1], H0 - Hi);
             }
         }
 
@@ -4932,18 +5042,16 @@ namespace MetricFlowX
             const double compatibility_res =
               U_hat[i] +
               static_cast<double>(s[i]) *
-                compute_invariant(
-                  A_hat[i],
-                  J.half_faces[i].cell->material_id(),
-                  compute_a_d_at_face(J.half_faces[i].cell,
-                                      J.half_faces[i].face_no)) -
+                compute_invariant(A_hat[i],
+                                  J.half_faces[i].cell->material_id(),
+                                  a_d[i]) -
               W[i];
 
             const types::global_dof_index row =
               (i == 0) ? u_idx[K - 1] : a_idx[i];
 
             if (locally_owned_dofs_.is_element(row))
-              F(row) += compatibility_res;
+              F_values.add(row, compatibility_res);
           }
       }
   }
@@ -4958,8 +5066,10 @@ namespace MetricFlowX
     const ExternalPressureProvider *provider,
     const bool                      pressure_only)
   {
-    TimerOutput::Scope timer(computing_timer,
+    TimerOutput::Scope                  timer(computing_timer,
                              "assemble_trace_continuity_equations");
+    const GhostedReadAccess<VectorType> y_values(y);
+    OwnedWriteAccess<VectorType>        F_values(F);
     for (const auto &p : trace_continuity_pairs)
       {
         Assert(locally_owned_dofs_.is_element(p.a_dup), ExcInternalError());
@@ -4967,8 +5077,8 @@ namespace MetricFlowX
           {
             if (!pressure_only)
               {
-                F(p.a_dup) += y(p.a_dup) - y(p.a_canon);
-                F(p.u_dup) += y(p.u_dup) - y(p.u_canon);
+                F_values.add(p.a_dup, y_values(p.a_dup) - y_values(p.a_canon));
+                F_values.add(p.u_dup, y_values(p.u_dup) - y_values(p.u_canon));
               }
           }
         else if (interior_transmission == InteriorTransmission::flux)
@@ -5004,7 +5114,8 @@ namespace MetricFlowX
                 const double a_c = std::max(static_cast<double>(y[p.a_canon]),
                                             minimum_positive_area_);
                 const double u_d = y[p.u_dup], u_c = y[p.u_canon];
-                F(p.a_dup) += (a_d * u_d - a_c * u_c) / reference_speed;
+                F_values.add(p.a_dup,
+                             (a_d * u_d - a_c * u_c) / reference_speed);
                 head_difference +=
                   .5 * (u_d * u_d - u_c * u_c) +
                   (compute_pressure_value(a_d, duplicate->material_id(), ad_d) -
@@ -5013,7 +5124,7 @@ namespace MetricFlowX
                                           ad_c)) /
                     density;
               }
-            F(p.u_dup) += head_difference / reference_speed;
+            F_values.add(p.u_dup, head_difference / reference_speed);
           }
       }
   }
@@ -5106,22 +5217,29 @@ namespace MetricFlowX
     // The fixed cell mass has zero trace/capacitor rows. Keep the sparse
     // matrix action separate from the output vector: PETSc and Trilinos have
     // different assembly-state rules for subsequent vector operations.
-    VectorType mass_action;
-    mass_action.reinit(locally_owned_dofs_, mpi_communicator_);
-    cell_mass_matrix_.vmult(mass_action, ydot);
+    if (mass_action_.size() != residual_F.size())
+      mass_action_.reinit(locally_owned_dofs_, mpi_communicator_);
+    cell_mass_matrix_.vmult(mass_action_, ydot);
 
     std::vector<double> residual_values(locally_owned_dofs_.n_elements());
-    for (const auto row : locally_owned_dofs_)
-      residual_values[locally_owned_dofs_.index_within_set(row)] =
-        mass_action(row) - residual_F(row);
+    {
+      const GhostedReadAccess<VectorType> mass_values(mass_action_);
+      const GhostedReadAccess<VectorType> F_values(residual_F);
+      unsigned int                        k = 0;
+      for (const auto row : locally_owned_dofs_)
+        residual_values[k++] = mass_values(row) - F_values(row);
+    }
 
     // RCR capacitor rows: differential, written directly in M*ydot - R form.
     assemble_rcr_capacitor_equations(y_relevant, ydot, residual_values, t);
 
 
-    for (const auto row : locally_owned_dofs_)
-      residual(row) =
-        residual_values[locally_owned_dofs_.index_within_set(row)];
+    {
+      OwnedWriteAccess<VectorType> residual_values_out(residual);
+      unsigned int                 k = 0;
+      for (const auto row : locally_owned_dofs_)
+        residual_values_out.set(row, residual_values[k++]);
+    }
     residual.compress(VectorOperation::insert);
     if (verbosity > 1)
       deallog.pop();

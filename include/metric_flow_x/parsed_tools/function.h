@@ -81,6 +81,15 @@ namespace MetricFlowX
       void
       update_expression(const std::string &expr);
 
+      /**
+       * The expression as set in the parameter file.
+       */
+      const std::string &
+      get_expression() const
+      {
+        return expression;
+      }
+
     private:
       /**
        * Reset the Function object using the expression, the constants, and
