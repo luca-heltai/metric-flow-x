@@ -174,6 +174,7 @@ namespace MetricFlowX
             options[METIS_OPTION_NCUTS]   = 4;
             options[METIS_OPTION_MINCONN] = 1;
             options[METIS_OPTION_CONTIG] =
+              partition_contiguous &&
               std::all_of(seen.begin(), seen.end(), [](bool v) { return v; });
             real_t imbalance = 1. + partition_imbalance;
             idx_t  edgecut   = 0;
