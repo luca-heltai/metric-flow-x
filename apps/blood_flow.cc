@@ -549,6 +549,10 @@ namespace MetricFlowX
                 problem.direct_solver =
                   std::make_unique<PETScWrappers::SparseDirectMUMPS>(
                     problem.direct_solver_control);
+#    if DEAL_II_VERSION_GTE(9, 8, 0)
+                // Factorize once per Jacobian; solve_with_jacobian reuses it.
+                problem.direct_solver->initialize(problem.linear_system_matrix);
+#    endif
 #  else
                 AssertThrow(
                   problem.n_mpi_processes == 1,
@@ -605,9 +609,14 @@ namespace MetricFlowX
 #endif
 #ifdef METRIC_FLOW_X_WITH_PETSC
 #  ifdef DEAL_II_PETSC_WITH_MUMPS
+#    if DEAL_II_VERSION_GTE(9, 8, 0)
+                problem.direct_solver->solve(z, r);
+#    else
+                // Older deal.II refactorizes inside solve(A, x, b).
                 problem.direct_solver->solve(problem.linear_system_matrix,
                                              z,
                                              r);
+#    endif
 #  else
 #    ifdef DEAL_II_WITH_UMFPACK
                 direct_factors.serial->vmult(z, r);
