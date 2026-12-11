@@ -80,6 +80,8 @@
 #include <utility>
 #include <vector>
 
+#include "metric_flow_x/local_vector_access.h"
+
 void
 test();
 
@@ -1289,6 +1291,79 @@ namespace MetricFlowX
     // reducing the locally stored cell centres over the communicator.
     std::map<unsigned int, std::pair<double, double>> vessel_s_bounds;
 
+    // Dense views of vessel_map and vessel_s_bounds, indexed by vessel id and
+    // rebuilt by build_global_vessel_data(). The vessel pointers refer to the
+    // map nodes, so later edits of vessel properties remain visible; adding or
+    // removing vessels requires setup_system().
+    std::vector<const VesselPhysicalProperties *> vessel_table_;
+    std::vector<std::pair<double, double>>        arc_bounds_table_;
+    std::vector<bool>                             has_arc_bounds_;
+
+    const VesselPhysicalProperties &
+    vessel_data(const unsigned int vid) const
+    {
+      if (vid < vessel_table_.size() && vessel_table_[vid] != nullptr)
+        return *vessel_table_[vid];
+      return vessel_map.at(vid);
+    }
+
+    const std::pair<double, double> &
+    vessel_arc_bounds(const unsigned int vid) const
+    {
+      if (vid < has_arc_bounds_.size() && has_arc_bounds_[vid])
+        return arc_bounds_table_[vid];
+      return vessel_s_bounds.at(vid);
+    }
+
+    void
+    build_vessel_tables();
+
+    // Reference-cell data shared by all cells with the same active FE index,
+    // built by build_assembly_tables() after the FE collection is set up.
+    struct EndShapeValues
+    {
+      // Nonzero contributions (local DoF, shape value) to the cell area and
+      // velocity at the cell end of each face, in local DoF order.
+      std::array<std::vector<std::pair<unsigned int, double>>, 2> area;
+      std::array<std::vector<std::pair<unsigned int, double>>, 2> velocity;
+      // Component of each local DoF.
+      std::vector<unsigned int> component;
+      // Value and reference-coordinate derivative of each local DoF's own
+      // component at the cell quadrature points, indexed [i * n_q + q].
+      std::vector<double> value;
+      std::vector<double> derivative;
+    };
+    // Cell Gauss quadrature on the reference interval [0, 1].
+    std::vector<double> cell_quadrature_points_;
+    std::vector<double> cell_quadrature_weights_;
+
+    // True if every component of the RHS expression is the literal 0.
+    bool
+                                rhs_is_zero() const;
+    std::vector<EndShapeValues> end_shape_values_;
+    // Local indices of (A_hat, U_hat) on each face in fe_collection_[0].
+    std::array<std::pair<unsigned int, unsigned int>, 2> trace_dof_on_face_;
+
+    void
+    build_assembly_tables();
+
+    // Cell area and velocity at the end of face face_no, from the cell's
+    // local DoF values.
+    std::pair<double, double>
+    cell_end_values(
+      const typename DoFHandler<dim, spacedim>::active_cell_iterator &cell,
+      const unsigned int                                              face_no,
+      const double *local_values) const
+    {
+      const auto &table = end_shape_values_[cell->active_fe_index()];
+      double      area = 0.0, velocity = 0.0;
+      for (const auto &[i, phi] : table.area[face_no])
+        area += local_values[i] * phi;
+      for (const auto &[i, phi] : table.velocity[face_no])
+        velocity += local_values[i] * phi;
+      return {area, velocity};
+    }
+
     // Raw VTK cell/point data arrays, indexed by the serial cell/vertex
     // numbering of the file and read on the group masters only.
     Vector<double> cell_vessel_ids, cell_a0, cell_r_d, cell_a_d, cell_E;
@@ -1377,16 +1452,12 @@ namespace MetricFlowX
     face_trace_dofs(const std::vector<types::global_dof_index> &ldofs,
                     const unsigned int                          f) const
     {
-      types::global_dof_index a = numbers::invalid_dof_index;
-      types::global_dof_index u = numbers::invalid_dof_index;
-      for (unsigned int i = 0; i < fe_collection_[0].n_dofs_per_cell(); ++i)
-        {
-          const unsigned int c =
-            fe_collection_[0].system_to_component_index(i).first;
-          if ((c == 2 || c == 3) && fe_collection_[0].has_support_on_face(i, f))
-            (c == 2 ? a : u) = ldofs[i];
-        }
-      return {a, u};
+      AssertIndexRange(f, trace_dof_on_face_.size());
+      const auto [a, u] = trace_dof_on_face_[f];
+      return {a == numbers::invalid_unsigned_int ? numbers::invalid_dof_index :
+                                                   ldofs[a],
+              u == numbers::invalid_unsigned_int ? numbers::invalid_dof_index :
+                                                   ldofs[u]};
     }
 
     // -----------------------------------------------------------------------
@@ -1433,6 +1504,36 @@ namespace MetricFlowX
       }
     };
     std::map<types::boundary_id, TerminalPort> terminal_ports;
+
+    // Per entry of boundary_faces: which closure applies and the terminal data
+    // it needs, resolved once by build_boundary_face_table() at the end of
+    // setup_system(). Pointers refer to map nodes, so edits of terminal
+    // values stay visible; changing which terminals exist requires
+    // setup_system().
+    enum class BoundaryClosure
+    {
+      dirichlet,
+      inflow,
+      sealed,
+      linked,
+      rcr,
+      reflection
+    };
+    struct BoundaryFaceInfo
+    {
+      BoundaryClosure     closure;
+      types::boundary_id  boundary_id;
+      bool                linked;     // has terminal links
+      bool                rcr_active; // RCR outlet with R1 > 0 or R2 > 0
+      const RCRPhysics   *rcr                                         = nullptr;
+      const TerminalPort *port                                        = nullptr;
+      const std::vector<std::pair<types::boundary_id, double>> *links = nullptr;
+      types::global_dof_index pc_dof = numbers::invalid_dof_index;
+    };
+    std::vector<BoundaryFaceInfo> boundary_face_table_;
+
+    void
+    build_boundary_face_table();
 
     void
     setup_terminal_connections();
@@ -1609,6 +1710,8 @@ namespace MetricFlowX
     // -----------------------------------------------------------------------
     mutable VectorType y_relevant;
     mutable VectorType residual_F;
+    // M * ydot in assemble_residual(), kept to avoid one allocation per call.
+    VectorType mass_action_;
 
     void
     update_ghosted_vectors(const VectorType &y) const;
@@ -1799,12 +1902,12 @@ namespace MetricFlowX
       const Point<spacedim>                                          &x) const
     {
       const unsigned int vid = cell->material_id();
-      const auto        &vpp = vessel_map.at(vid);
+      const auto        &vpp = vessel_data(vid);
 
       if (vpp.r_in <= 0.0 || vpp.r_out <= 0.0)
         return vpp.a_d;
 
-      const auto &[s_min, s_max] = vessel_s_bounds.at(vid);
+      const auto &[s_min, s_max] = vessel_arc_bounds(vid);
 
       const Tensor<1, spacedim> d_hat = compute_directional_vector(cell);
 
@@ -1867,7 +1970,7 @@ namespace MetricFlowX
       // This is the vessel tube/transmural law supplied by the network data.
       // The physical pressure used by assembly is this value plus the
       // prescribed external pressure, through compute_physical_pressure().
-      const auto  &vpp  = vessel_map.at(vid);
+      const auto  &vpp  = vessel_data(vid);
       const double beta = vpp.beta_p;
       return vpp.p0 + beta / a_d_local * (std::sqrt(A) - std::sqrt(a_d_local)) +
              vpp.p_d;
@@ -1878,7 +1981,7 @@ namespace MetricFlowX
                                 const unsigned int vid,
                                 const double       a_d_local) const
     {
-      const auto  &vpp    = vessel_map.at(vid);
+      const auto  &vpp    = vessel_data(vid);
       const double beta_p = vpp.beta_p;
       return beta_p / (2.0 * a_d_local * std::sqrt(std::max(A, 1e-30)));
     }
@@ -1956,7 +2059,7 @@ namespace MetricFlowX
     double
     compute_pressure_value(const double A, const unsigned int vid) const
     {
-      return compute_pressure_value(A, vid, vessel_map.at(vid).a_d);
+      return compute_pressure_value(A, vid, vessel_data(vid).a_d);
     }
 
     double
@@ -1989,19 +2092,19 @@ namespace MetricFlowX
     double
     compute_pressure_derivative(const double A, const unsigned int vid) const
     {
-      return compute_pressure_derivative(A, vid, vessel_map.at(vid).a_d);
+      return compute_pressure_derivative(A, vid, vessel_data(vid).a_d);
     }
 
     double
     compute_wave_speed(const double A, const unsigned int vid) const
     {
-      return compute_wave_speed(A, vid, vessel_map.at(vid).a_d);
+      return compute_wave_speed(A, vid, vessel_data(vid).a_d);
     }
 
     double
     compute_wave_speed_derivative(const double A, const unsigned int vid) const
     {
-      return compute_wave_speed_derivative(A, vid, vessel_map.at(vid).a_d);
+      return compute_wave_speed_derivative(A, vid, vessel_data(vid).a_d);
     }
 
     // -----------------------------------------------------------------------
