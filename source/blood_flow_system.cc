@@ -18,6 +18,7 @@
  * vectors, write only rows this rank owns, and close with one compress().
  * --------------------------------------------------------------------------
  */
+#include <deal.II/base/array_view.h>
 #include <deal.II/base/function_parser.h>
 #include <deal.II/base/mpi.h>
 #include <deal.II/base/types.h>
@@ -3640,62 +3641,87 @@ namespace MetricFlowX
         }
     });
 
+    // Fill vessel ids collected in the map to a vector for fast access
+    std::vector<unsigned int> probe_vessels;
     for (const auto &[vid, vpp] : vessel_map)
       {
         (void)vpp;
-        if (!selected.empty() && !selected.count(vid))
-          continue;
-
-        double     s_mid = 0.0;
-        const auto it    = vessel_s_bounds.find(vid);
-        if (it != vessel_s_bounds.end())
-          s_mid = 0.5 * (it->second.first + it->second.second);
-
-        // Pick the cell whose arc-length interval contains s_mid (distance 0)
-        // and probe it at the reference coordinate of s_mid.  Probing at the
-        // centre of the nearest cell instead would move the probe with the
-        // mesh (L/2, L/4, 3L/8, ... for 1, 2, 4, ... cells per vessel), and
-        // runs on different refinements would not be comparable.
-        double best_dist = std::numeric_limits<double>::max();
-        double best_xi   = 0.5;
-        typename DoFHandler<dim, spacedim>::active_cell_iterator best_cell;
-        bool                                                     found = false;
-
-        for (const auto &cell : dof_handler_.active_cell_iterators())
-          {
-            if (!cell->is_locally_owned())
-              continue;
-            if (cell->material_id() != vid)
-              continue;
-
-            const Tensor<1, spacedim> d_hat = compute_directional_vector(cell);
-            const double              s0    = cell->vertex(0) * d_hat;
-            const double              s1    = cell->vertex(1) * d_hat;
-            const double d = std::max(0.0, std::max(s0 - s_mid, s_mid - s1));
-            if (d < best_dist)
-              {
-                best_dist = d;
-                best_cell = cell;
-                best_xi   = std::clamp((s_mid - s0) / (s1 - s0), 0.0, 1.0);
-                found     = true;
-              }
-          }
-
-        // Ties are broken by rank, so exactly one rank claims the vessel even
-        // if two of them report the same distance.
-        const auto winner =
-          Utilities::MPI::min_max_avg(best_dist, mpi_communicator_);
-        const unsigned int winning_rank =
-          Utilities::MPI::min(found && best_dist <= winner.min ?
-                                this_mpi_process :
-                                numbers::invalid_unsigned_int,
-                              mpi_communicator_);
-
-        if (winning_rank != this_mpi_process || !found)
-          continue;
-
-        probe_targets.emplace_back(vid, best_cell, best_xi);
+        if (selected.empty() || selected.count(vid) > 0)
+          probe_vessels.push_back(vid);
       }
+
+    const unsigned int n_probes = probe_vessels.size();
+    const unsigned int n_vessel_ids =
+      vessel_map.empty() ? 0 : vessel_map.rbegin()->first + 1;
+    std::vector<unsigned int> probe_slot(n_vessel_ids,
+                                         numbers::invalid_unsigned_int);
+    std::vector<double>       s_mid(n_probes, 0.0);
+    for (unsigned int k = 0; k < n_probes; ++k)
+      {
+        probe_slot[probe_vessels[k]] = k;
+        const auto it                = vessel_s_bounds.find(probe_vessels[k]);
+        if (it != vessel_s_bounds.end())
+          s_mid[k] = 0.5 * (it->second.first + it->second.second);
+      }
+
+    // Pick, per vessel, the cell whose arc-length interval contains s_mid
+    // (distance 0) and probe it at the reference coordinate of s_mid.
+    // Probing at the centre of the nearest cell instead would move the probe
+    // with the mesh (L/2, L/4, 3L/8, ... for 1, 2, 4, ... cells per vessel),
+    // and runs on different refinements would not be comparable. One pass
+    // over the owned cells updates the candidate of the cell's vessel; the
+    // first cell with the smallest distance wins.
+    std::vector<double> best_dist(n_probes, std::numeric_limits<double>::max());
+    std::vector<double> best_xi(n_probes, 0.5);
+    std::vector<typename DoFHandler<dim, spacedim>::active_cell_iterator>
+                      best_cell(n_probes);
+    std::vector<bool> found(n_probes, false);
+
+    if (dof_handler_.get_triangulation().n_active_cells() > 0)
+      for (const auto &cell : dof_handler_.active_cell_iterators())
+        {
+          if (!cell->is_locally_owned())
+            continue;
+          const unsigned int vid = cell->material_id();
+          if (vid >= n_vessel_ids ||
+              probe_slot[vid] == numbers::invalid_unsigned_int)
+            continue;
+          const unsigned int k = probe_slot[vid];
+
+          const Tensor<1, spacedim> d_hat = compute_directional_vector(cell);
+          const double              s0    = cell->vertex(0) * d_hat;
+          const double              s1    = cell->vertex(1) * d_hat;
+          const double              d =
+            std::max(0.0, std::max(s0 - s_mid[k], s_mid[k] - s1));
+          if (d < best_dist[k])
+            {
+              best_dist[k] = d;
+              best_cell[k] = cell;
+              best_xi[k]   = std::clamp((s_mid[k] - s0) / (s1 - s0), 0.0, 1.0);
+              found[k]     = true;
+            }
+        }
+
+    // Two reductions for all vessels together. Ties are broken by rank, so
+    // exactly one rank claims each vessel even if two of them report the same
+    // distance.
+    std::vector<double> global_dist(n_probes);
+    Utilities::MPI::min(ArrayView<const double>(best_dist),
+                        mpi_communicator_,
+                        make_array_view(global_dist));
+    std::vector<unsigned int> candidate(n_probes);
+    for (unsigned int k = 0; k < n_probes; ++k)
+      candidate[k] = found[k] && best_dist[k] <= global_dist[k] ?
+                       this_mpi_process :
+                       numbers::invalid_unsigned_int;
+    std::vector<unsigned int> winning_rank(n_probes);
+    Utilities::MPI::min(ArrayView<const unsigned int>(candidate),
+                        mpi_communicator_,
+                        make_array_view(winning_rank));
+
+    for (unsigned int k = 0; k < n_probes; ++k)
+      if (found[k] && winning_rank[k] == this_mpi_process)
+        probe_targets.emplace_back(probe_vessels[k], best_cell[k], best_xi[k]);
   }
 
   // ============================================================================
