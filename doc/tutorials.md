@@ -10,5 +10,5 @@
 :hidden:
 :maxdepth: 1
 
-tutorials/z-anatomy-systemic
+tutorials/z_anatomy_systemic
 ```

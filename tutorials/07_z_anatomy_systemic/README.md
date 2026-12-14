@@ -8,7 +8,7 @@ aortic inflow. The flow is prescribed continuously over ten 0.8 s heartbeats.
 
 ## Systemic circulation replay
 
-[![Preview of the normotensive systemic network colored by pressure](reference/systemic-replay-poster.png)](https://github.com/luca-heltai/metric-flow-x/releases/download/datasets-final-version-v1/z_anatomy_systemic_normal_pressure_replay_v1.mp4)
+[![Preview of the normotensive systemic network colored by pressure](reference/systemic_replay_poster.png)](https://github.com/luca-heltai/metric-flow-x/releases/download/datasets-final-version-v1/z_anatomy_systemic_normal_pressure_replay_v1.mp4)
 
 [Watch the MP4](https://github.com/luca-heltai/metric-flow-x/releases/download/datasets-final-version-v1/z_anatomy_systemic_normal_pressure_replay_v1.mp4). The video replays the archived VTK fields from
 0 to 8.0 s at half speed. The network is colored by local pressure, with the
@@ -75,7 +75,7 @@ by a separate MOX-driven pulmonary circuit.
 
 ## Downstream probes on the final heartbeat
 
-![Six downstream flow, pressure and lumen area traces for the final heartbeat](reference/downstream-last-beat.svg)
+![Six downstream flow, pressure and lumen area traces for the final heartbeat](reference/downstream_last_beat.svg)
 
 The figure uses all 81 samples from 7.2 to 8.0 s in
 [`downstream.csv`](https://github.com/luca-heltai/metric-flow-x/blob/main/tutorials/07_z_anatomy_systemic/reference/downstream.csv), with the time axis shifted to
