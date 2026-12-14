@@ -66,6 +66,14 @@ this at all 801 output times. The liver workflow adds its own assumed
 and apply their own periodic preparation. The pulmonary workflow is supplied
 by a separate MOX-driven pulmonary circuit.
 
+
+### Downstream examples in ImmersX
+
+- [Z-Anatomy liver perfusion](https://luca-heltai.github.io/immersx/tutorials/z-anatomy-liver.html)
+  uses hepatic artery flow and inferior vena cava pressure for the IRCAD11 model.
+- [Z-Anatomy brain with MRE materials](https://luca-heltai.github.io/immersx/tutorials/z-anatomy-brain-mre.html)
+  uses proximal M1 flow and external jugular pressure for the regional model.
+
 ## Downstream probes on the final heartbeat
 
 ![Six downstream flow, pressure and lumen area traces for the final heartbeat](reference/downstream-last-beat.svg)
