@@ -36,7 +36,7 @@ mpirun -np 1 /path/to/blood_flow case.prm
 ```
 
 In a MetricFlowX checkout with the executable built under `build/`, you can
-also download and extract the same ZIP with [download.sh](download.sh).
+also download and extract the same ZIP with [download.sh](https://github.com/luca-heltai/metric-flow-x/blob/main/tutorials/07_z_anatomy_systemic/download.sh).
 Run these commands from the repository root.
 
 ```sh
@@ -51,8 +51,8 @@ The table gives the vessel IDs and columns used by each organ workflow.
 
 | Organ workflow | Vessel ID | Series |
 | --- | ---: | --- |
-| IRCAD11 liver | 94 | `flow_m3_s` at the proper hepatic artery |
-| IRCAD11 liver | 7298 | `pressure_Pa` at the cranial inferior vena cava |
+| Z-Anatomy liver | 94 | `flow_m3_s` at the proper hepatic artery |
+| Z-Anatomy liver | 7298 | `pressure_Pa` at the cranial inferior vena cava |
 | ExaBrain and cerebral ImmersX–MetricFlowX | 264 | `area_m2` and `flow_m3_s` at proximal left M1 |
 | ExaBrain | 269 | `area_m2` at distal left M1 |
 | Cerebral ImmersX–MetricFlowX | 5463 | `pressure_Pa` at the left external jugular vein |
@@ -66,11 +66,10 @@ this at all 801 output times. The liver workflow adds its own assumed
 and apply their own periodic preparation. The pulmonary workflow is supplied
 by a separate MOX-driven pulmonary circuit.
 
-
 ### Downstream examples in ImmersX
 
 - [Z-Anatomy liver perfusion](https://luca-heltai.github.io/immersx/tutorials/z-anatomy-liver.html)
-  uses hepatic artery flow and inferior vena cava pressure for the IRCAD11 model.
+  uses hepatic artery flow and inferior vena cava pressure for the Z-Anatomy liver model.
 - [Z-Anatomy brain with MRE materials](https://luca-heltai.github.io/immersx/tutorials/z-anatomy-brain-mre.html)
   uses proximal M1 flow and external jugular pressure for the regional model.
 
@@ -79,13 +78,13 @@ by a separate MOX-driven pulmonary circuit.
 ![Six downstream flow, pressure and lumen area traces for the final heartbeat](reference/downstream-last-beat.svg)
 
 The figure uses all 81 samples from 7.2 to 8.0 s in
-[`downstream.csv`](reference/downstream.csv), with the time axis shifted to
+[`downstream.csv`](https://github.com/luca-heltai/metric-flow-x/blob/main/tutorials/07_z_anatomy_systemic/reference/downstream.csv), with the time axis shifted to
 the start of the beat. Flow signs are preserved. Pressure is shown in mmHg,
 flow in mL/s and lumen area in mm².
 
 ## Archived reference and provenance
 
-[reference/downstream.csv](reference/downstream.csv) contains the six series
+[reference/downstream.csv](https://github.com/luca-heltai/metric-flow-x/blob/main/tutorials/07_z_anatomy_systemic/reference/downstream.csv) contains the six series
 extracted from the archived result. The accepted run completed at 8.0 s.
 Its volume-weighted arterial pressure, averaged over the tenth beat, was
 86.095 mmHg against 86.229 mmHg from MOX. The tutorial inputs and probe
