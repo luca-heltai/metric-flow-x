@@ -14,6 +14,9 @@ reproducibility documentation and runtime behavior of the model
   curves are available from the referenced tutorial inputs.
 - [ADAN56 benchmark](../../tutorials/04_adan56/README.md) — a source-backed
   56-anatomical-artery input represented by 77 computational vessel segments;
+- [Extended Z-Anatomy systemic circulation](../../tutorials/07_z_anatomy_systemic/README.md)
+  — normotensive dealii-X fit with a ready-to-run input ZIP, a replay and
+  downstream probe traces.
 
 ## Fourth tutorial status
 
