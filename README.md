@@ -446,6 +446,12 @@ compares terminal pressure/flow within solver tolerance. It does not establish
 MOX pressure datum, valve sign, cardiac period, RCR compatibility or a complete
 physiological cardiac cycle.
 
+## Virtual Human systemic circulation
+
+The [extended Z-Anatomy systemic tutorial](tutorials/07_z_anatomy_systemic/README.md)
+provides the normotensive dealii-X Virtual Human input deck, a replay of the
+archived run and the downstream probes used by the liver and brain models.
+
 ## Hepatic vascular datasets
 
 The [hepatic import workflow](doc/hepatic_datasets.md) downloads checked IRCAD,
