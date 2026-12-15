@@ -35,8 +35,8 @@ namespace MetricFlowX
                             {value_column, internal::TableColumn::Type::real}},
                            separators,
                            /*require_csv_file=*/true);
-    const auto               columns = csv.GetColumnNames();
-    std::set<std::string>    names;
+    const auto            columns = csv.GetColumnNames();
+    std::set<std::string> names;
     for (const auto &name : columns)
       if (name.empty() || !names.insert(name).second)
         throw std::invalid_argument(
