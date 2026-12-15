@@ -32,9 +32,9 @@
 #include <deal.II/lac/affine_constraints.h>
 #include <deal.II/lac/dynamic_sparsity_pattern.h>
 
-#include <metric_flow_x/io/table_output.h>
 #include <metric_flow_x/compatibility/fully_distributed_tria.h>
 #include <metric_flow_x/config.h>
+#include <metric_flow_x/io/table_output.h>
 // Include only the backend selected when the library was built.
 #ifdef METRIC_FLOW_X_WITH_PETSC
 #  include <deal.II/lac/petsc_precondition.h>
@@ -1661,13 +1661,13 @@ namespace MetricFlowX
     std::string                     inflow_csv_file;
     double                          inflow_csv_period = 0.;
     std::string                     output_terminal_csv_file;
-    std::string   output_network_terminals_csv_file  = "network_terminals.csv";
-    std::string   output_mass_conservation_csv_file  = "mass_conservation.csv";
-    std::string   output_ida_statistics_csv_file     = "ida_statistics.csv";
-    std::string   output_ida_step_history_csv_file   = "ida_step_history.csv";
-    std::string   output_ida_internal_steps_csv_file = "ida_internal_steps.csv";
-    std::string   output_scaling_timings_csv_file    = "scaling_timings.csv";
-    std::string   output_flow_regime_csv_file        = "flow_regime.csv";
+    std::string output_network_terminals_csv_file  = "network_terminals.csv";
+    std::string output_mass_conservation_csv_file  = "mass_conservation.csv";
+    std::string output_ida_statistics_csv_file     = "ida_statistics.csv";
+    std::string output_ida_step_history_csv_file   = "ida_step_history.csv";
+    std::string output_ida_internal_steps_csv_file = "ida_internal_steps.csv";
+    std::string output_scaling_timings_csv_file    = "scaling_timings.csv";
+    std::string output_flow_regime_csv_file        = "flow_regime.csv";
     internal::TableOutput csv_terminal;
 
     // -----------------------------------------------------------------------
@@ -1689,10 +1689,10 @@ namespace MetricFlowX
     // mass_conservation.csv state (rank 0 writes the file; every rank keeps
     // the running values because the reductions are collective).
     mutable internal::TableOutput mass_log;
-    mutable double        mass_prev_volume = 0.0;
-    mutable double        mass_prev_t      = 0.0;
-    mutable double        mass_flow_scale  = 0.0;
-    mutable bool          mass_initialized = false;
+    mutable double                mass_prev_volume = 0.0;
+    mutable double                mass_prev_t      = 0.0;
+    mutable double                mass_flow_scale  = 0.0;
+    mutable bool                  mass_initialized = false;
 
     // ida_statistics.csv state: bdf_steps[k] = accepted steps at BDF order k
     // (k = 1..5), exact with per-step polling, grouped by output otherwise.
@@ -1715,15 +1715,15 @@ namespace MetricFlowX
     long int                              ida_jacobian_evaluations = 0;
     long int                              ida_linear_solves        = 0;
     long int                              ida_linear_iterations    = 0;
-    double        accepted_h_min = std::numeric_limits<double>::infinity();
-    double        accepted_h_max = 0.;
+    double accepted_h_min = std::numeric_limits<double>::infinity();
+    double accepted_h_max = 0.;
     internal::TableOutput ida_internal_log;
-    long int      is_prev_nst   = 0;
-    long int      is_prev_nni   = 0;
-    long int      is_prev_ncfn  = 0;
-    long int      is_prev_netf  = 0;
-    long int      is_prev_nls   = 0;
-    double        is_t_accepted = 0.0;
+    long int              is_prev_nst   = 0;
+    long int              is_prev_nni   = 0;
+    long int              is_prev_ncfn  = 0;
+    long int              is_prev_netf  = 0;
+    long int              is_prev_nls   = 0;
+    double                is_t_accepted = 0.0;
 
     bool accepted_step_extrema_complete = true;
 
