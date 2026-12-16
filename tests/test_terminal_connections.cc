@@ -188,8 +188,9 @@ test()
       if (flow.locally_owned_dofs_.is_element(v2.area))
         {
           const double boundary =
-            venous_capacitor ? p2 - 2e6 * q2 - 7000. : p2 - 1e9 * q2 - 9000.;
-          AssertThrow(std::abs(residual(v2.area) + boundary) < 1e-9,
+            venous_capacitor ? p2 - 2e6 * q2 - 7000. : (p2 - 9000.) / 1e9 - q2;
+          const double tolerance = venous_capacitor ? 1e-9 : 1e-18;
+          AssertThrow(std::abs(residual(v2.area) + boundary) < tolerance,
                       ExcMessage("Incorrect inward venous port balance."));
         }
       if (venous_capacitor &&
