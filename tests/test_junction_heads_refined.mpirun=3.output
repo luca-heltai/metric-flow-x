@@ -1,0 +1,5 @@
+
+DEAL::t=0.00000
+DEAL::aortic, 2 refinements, alpha 100000.: traces, 50 of 98 unknowns factorized, matches MUMPS
+DEAL::t=0.00000
+DEAL::aortic, 2 refinements, alpha 3000.00: traces, 50 of 98 unknowns factorized, matches MUMPS

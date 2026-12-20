@@ -35,6 +35,7 @@
 #include <metric_flow_x/compatibility/fully_distributed_tria.h>
 #include <metric_flow_x/config.h>
 #include <metric_flow_x/io/table_output.h>
+#include <metric_flow_x/local_jacobian_target.h>
 // Include only the backend selected when the library was built.
 #ifdef METRIC_FLOW_X_WITH_PETSC
 #  include <deal.II/lac/petsc_precondition.h>
@@ -172,7 +173,7 @@ namespace MetricFlowX
       using SparseMatrix    = dealii::TrilinosWrappers::SparseMatrix;
       using PreconditionILU = dealii::TrilinosWrappers::PreconditionILU;
     } // namespace MPI
-    using SolverGMRES             = dealii::SolverGMRES<MPI::Vector>;
+    using SolverGMRES = dealii::SolverGMRES<MPI::Vector>;
 #else
 #  error DEAL_II_WITH_PETSC or DEAL_II_WITH_TRILINOS required
 #endif
@@ -198,6 +199,118 @@ namespace MetricFlowX
   // ---------------------------------------------------------------------------
   using VectorType = LA::MPI::Vector;
   using MatrixType = LA::MPI::SparseMatrix;
+
+  // ---------------------------------------------------------------------------
+  // JacobianSink
+  //
+  // Destination of the Jacobian block assembly: the distributed matrix, or a
+  // LocalJacobianTarget (e.g. the per-cell storage of CondensedJacobian) that
+  // receives the same entries without a global sparse matrix. The overloads
+  // mirror the matrix add() calls of the block assembly; rows are locally
+  // owned.
+  // ---------------------------------------------------------------------------
+  class JacobianSink
+  {
+  public:
+    explicit JacobianSink(MatrixType &matrix)
+      : matrix(&matrix)
+    {}
+
+    void
+    route_to(LocalJacobianTarget *target)
+    {
+      local = target;
+    }
+
+    void
+    add(const types::global_dof_index row,
+        const types::global_dof_index column,
+        const double                  value)
+    {
+      if (local)
+        local->add(row, column, value);
+      else
+        matrix->add(row, column, value);
+    }
+
+    void
+    add(const types::global_dof_index  row,
+        const types::global_dof_index  n_columns,
+        const types::global_dof_index *columns,
+        const double                  *values,
+        const bool                     elide_zero_values      = false,
+        const bool                     col_indices_are_sorted = false)
+    {
+      if (local)
+        local->add_row(row, n_columns, columns, values);
+      else
+        matrix->add(row,
+                    n_columns,
+                    columns,
+                    values,
+                    elide_zero_values,
+                    col_indices_are_sorted);
+    }
+
+    void
+    add(const std::vector<types::global_dof_index> &indices,
+        const FullMatrix<double>                   &values)
+    {
+      if (local)
+        {
+          for (unsigned int i = 0; i < indices.size(); ++i)
+            local->add_row(indices[i],
+                           indices.size(),
+                           indices.data(),
+                           &values(i, 0));
+        }
+      else
+        matrix->add(indices, values);
+    }
+
+    // this += factor * other, for a matrix with locally owned rows.
+    void
+    add(const double factor, const MatrixType &other)
+    {
+      if (local)
+        {
+          const auto range = other.local_range();
+#ifdef METRIC_FLOW_X_WITH_PETSC
+          // Read the rows directly: end(row) of deal.II's PETSc iterators
+          // scans all following empty rows, which is quadratic for the
+          // sparse invariant matrices.
+          const Mat matrix = static_cast<Mat>(other);
+          for (auto row = range.first; row < range.second; ++row)
+            {
+              PetscInt           n_columns;
+              const PetscInt    *columns;
+              const PetscScalar *values;
+              const PetscInt     petsc_row = row;
+              AssertThrow(
+                MatGetRow(matrix, petsc_row, &n_columns, &columns, &values) ==
+                  0,
+                dealii::ExcMessage("MatGetRow failed."));
+              for (PetscInt e = 0; e < n_columns; ++e)
+                if (values[e] != 0.0)
+                  local->add(row, columns[e], factor * values[e]);
+              MatRestoreRow(matrix, petsc_row, &n_columns, &columns, &values);
+            }
+#else
+          for (auto row = range.first; row < range.second; ++row)
+            for (auto entry = other.begin(row); entry != other.end(row);
+                 ++entry)
+              if (entry->value() != 0.0)
+                local->add(row, entry->column(), factor * entry->value());
+#endif
+        }
+      else
+        matrix->add(factor, other);
+    }
+
+  private:
+    MatrixType          *matrix;
+    LocalJacobianTarget *local = nullptr;
+  };
 
   // ---------------------------------------------------------------------------
   // FaceTraceDof
@@ -873,6 +986,23 @@ namespace MetricFlowX
       MatrixType                     &destination) const;
 
     // Jacobian dF/dy + alpha * dF/dydot.
+    // Add the Jacobian J = -dR/dy + alpha * M of assemble_jacobian() to
+    // `target` entry by entry, without the distributed matrix. Not available
+    // with an external pressure provider.
+    // Global (A_hat, U_hat) trace DoFs of every junction known on this rank,
+    // in the order of its half-faces (row placement as in
+    // assemble_jacobian_trace_junction_block()).
+    std::vector<
+      std::vector<std::pair<types::global_dof_index, types::global_dof_index>>>
+    junction_trace_dofs() const;
+
+    void
+    assemble_jacobian_into(const double         t,
+                           const VectorType    &y,
+                           const VectorType    &ydot,
+                           const double         alpha,
+                           LocalJacobianTarget &target);
+
     void
     assemble_jacobian(const double      t,
                       const VectorType &y,
@@ -1659,7 +1789,10 @@ namespace MetricFlowX
     // -----------------------------------------------------------------------
     // Linear algebra
     // -----------------------------------------------------------------------
-    MatrixType                  jacobian_matrix;
+    MatrixType jacobian_matrix;
+    // Block assembly writes through this sink (into jacobian_matrix unless
+    // assemble_jacobian_into() routes it elsewhere).
+    JacobianSink                jacobian_sink_{jacobian_matrix};
     std::shared_ptr<MatrixType> state_jacobian_matrix_ =
       std::make_shared<MatrixType>();
     // Fixed state-mode trace constraints on the current mesh/DoF ownership.
@@ -1737,16 +1870,18 @@ namespace MetricFlowX
     unsigned int initial_consistency_max_iterations = 30;
     bool         check_initial_jacobian             = false;
 
-    bool         write_solution_output  = true;
-    std::string  output_filename        = "solution";
-    bool         use_direct_solver      = true;
-    bool         use_junction_mesh      = true;
-    bool         use_riemann_invariants = true;
-    unsigned int n_refinement_cycles    = 1;
-    unsigned int n_global_refinements   = 5;
-    std::string  vtk_file_path          = "mesh.vtk";
-    std::string  output_directory       = "";
-    unsigned int verbosity              = 0;
+    bool         write_solution_output    = true;
+    std::string  output_filename          = "solution";
+    bool         use_direct_solver        = true;
+    bool         condense_cell_unknowns   = false; // PETSc MUMPS only
+    bool         reduce_to_junction_heads = false; // with condensation
+    bool         use_junction_mesh        = true;
+    bool         use_riemann_invariants   = true;
+    unsigned int n_refinement_cycles      = 1;
+    unsigned int n_global_refinements     = 5;
+    std::string  vtk_file_path            = "mesh.vtk";
+    std::string  output_directory         = "";
+    unsigned int verbosity                = 0;
     std::string  outlet_type;
     double       theta    = 0.5;
     double       theta_bd = 0.5;

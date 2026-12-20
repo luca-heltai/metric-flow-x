@@ -270,6 +270,17 @@ namespace MetricFlowX
       write_solution_output,
       "Write solution VTU and vessel CSV files and evaluate output diagnostics.");
     add_parameter("Use direct solver", use_direct_solver);
+    add_parameter("Condense cell unknowns",
+                  condense_cell_unknowns,
+                  "Direct solver only: eliminate the cell unknowns cell by "
+                  "cell and factorize the trace system with MUMPS. Exact; "
+                  "requires the PETSc backend with MUMPS.");
+    add_parameter(
+      "Reduce to junction heads",
+      reduce_to_junction_heads,
+      "With Condense cell unknowns: solve the trace system through one "
+      "head unknown per junction (vessels of one cell between junctions "
+      "and uncoupled terminals); otherwise the trace system is used.");
     add_parameter("Initial state source", initial_state_source);
     add_parameter("Initial condition policy", initial_condition_policy);
     add_parameter("Initial consistency tolerance",
@@ -5183,7 +5194,7 @@ namespace MetricFlowX
                              "assemble_jacobian_trace_continuity_block");
     if (interior_transmission == InteriorTransmission::state)
       {
-        jacobian_matrix.add(1., state_trace_continuity_matrix_);
+        jacobian_sink_.add(1., state_trace_continuity_matrix_);
         return;
       }
     for (const auto &p : trace_continuity_pairs)
@@ -5213,15 +5224,15 @@ namespace MetricFlowX
                   raw_area > minimum_positive_area_ ? 1. : 0.;
                 const double factor = sign / reference_speed;
                 const double ad     = compute_a_d_at_face(cell, face);
-                jacobian_matrix.add(p.a_dup, a_column, factor * u * active);
-                jacobian_matrix.add(p.a_dup, u_column, factor * area);
-                jacobian_matrix.add(
+                jacobian_sink_.add(p.a_dup, a_column, factor * u * active);
+                jacobian_sink_.add(p.a_dup, u_column, factor * area);
+                jacobian_sink_.add(
                   p.u_dup,
                   a_column,
                   factor * active *
                     compute_pressure_derivative(area, cell->material_id(), ad) /
                     density);
-                jacobian_matrix.add(p.u_dup, u_column, factor * u);
+                jacobian_sink_.add(p.u_dup, u_column, factor * u);
               }
           }
       }
@@ -5828,6 +5839,68 @@ namespace MetricFlowX
   }
 
   template <int dim, int spacedim>
+  std::vector<
+    std::vector<std::pair<types::global_dof_index, types::global_dof_index>>>
+  BloodFlowSystem<dim, spacedim>::junction_trace_dofs() const
+  {
+    std::vector<
+      std::vector<std::pair<types::global_dof_index, types::global_dof_index>>>
+                                         result;
+    std::vector<types::global_dof_index> dofs;
+    for (const auto &J : junctions)
+      {
+        auto &branches = result.emplace_back();
+        for (const auto &hf : J.half_faces)
+          {
+            dofs.resize(hf.cell->get_fe().n_dofs_per_cell());
+            hf.cell->get_dof_indices(dofs);
+            branches.push_back(face_trace_dofs(dofs, hf.face_no));
+          }
+      }
+    return result;
+  }
+
+  template <int dim, int spacedim>
+  void
+  BloodFlowSystem<dim, spacedim>::assemble_jacobian_into(
+    const double         t,
+    const VectorType    &y,
+    const VectorType    &ydot,
+    const double         alpha,
+    LocalJacobianTarget &target)
+  {
+    TimerOutput::Scope timer(computing_timer, "assemble_jacobian");
+    AssertThrow(!external_pressure_provider,
+                ExcMessage("assemble_jacobian_into() does not support an "
+                           "external pressure provider."));
+    // Same sequence as assemble_state_jacobian() and assemble_jacobian():
+    // J = -(blocks + invariant part + state continuity rows) + alpha * D.
+    update_ghosted_vectors(y);
+    assemble_derivative_jacobian(t, y, ydot);
+    jacobian_sink_.route_to(&target);
+    try
+      {
+        target.set_entry_factor(-1.0);
+        assemble_jacobian_cell_block(t, y_relevant);
+        assemble_jacobian_trace_interior_block(y_relevant);
+        assemble_jacobian_trace_boundary_block(t, y_relevant, false);
+        assemble_jacobian_trace_junction_block(y_relevant, false);
+        assemble_jacobian_trace_continuity_block();
+        assemble_jacobian_rcr_capacitor_block(y_relevant, false);
+        jacobian_sink_.add(1., invariant_state_jacobian_matrix_);
+        target.set_entry_factor(alpha);
+        jacobian_sink_.add(1., *derivative_jacobian_matrix_);
+        target.set_entry_factor(1.0);
+      }
+    catch (...)
+      {
+        jacobian_sink_.route_to(nullptr);
+        throw;
+      }
+    jacobian_sink_.route_to(nullptr);
+  }
+
+  template <int dim, int spacedim>
   void
   BloodFlowSystem<dim, spacedim>::export_jacobian_matrix_market(
     const std::string &filename,
@@ -6209,14 +6282,14 @@ namespace MetricFlowX
             if (std::any_of(row_values,
                             row_values + n_trace_columns,
                             [](const double value) { return value != 0.0; }))
-              jacobian_matrix.add(ldofs[i],
-                                  n_trace_columns,
-                                  trace_columns.data(),
-                                  row_values,
-                                  true,
-                                  false);
+              jacobian_sink_.add(ldofs[i],
+                                 n_trace_columns,
+                                 trace_columns.data(),
+                                 row_values,
+                                 true,
+                                 false);
           }
-        jacobian_matrix.add(ldofs, cell_matrix);
+        jacobian_sink_.add(ldofs, cell_matrix);
       }
   }
 
@@ -6274,12 +6347,8 @@ namespace MetricFlowX
                     cell->material_id(),
                     ad,
                     ad);
-                  jacobian_matrix.add(face.trace.a_hat_dof,
-                                      indices[j],
-                                      flux[0]);
-                  jacobian_matrix.add(face.trace.u_hat_dof,
-                                      indices[j],
-                                      flux[1]);
+                  jacobian_sink_.add(face.trace.a_hat_dof, indices[j], flux[0]);
+                  jacobian_sink_.add(face.trace.u_hat_dof, indices[j], flux[1]);
                 }
             }
         return;
@@ -6393,8 +6462,8 @@ namespace MetricFlowX
                                  ad_L,
                                  ad_face);
 
-            jacobian_matrix.add(a_row, ldofs_L[j], dFA);
-            jacobian_matrix.add(u_row, ldofs_L[j], dFU);
+            jacobian_sink_.add(a_row, ldofs_L[j], dFA);
+            jacobian_sink_.add(u_row, ldofs_L[j], dFU);
           }
 
         // ================================================================
@@ -6427,8 +6496,8 @@ namespace MetricFlowX
                                  ad_R,
                                  ad_face);
 
-            jacobian_matrix.add(a_row, ldofs_R[j], dFA);
-            jacobian_matrix.add(u_row, ldofs_R[j], dFU);
+            jacobian_sink_.add(a_row, ldofs_R[j], dFA);
+            jacobian_sink_.add(u_row, ldofs_R[j], dFU);
           }
 
         // ================================================================
@@ -6479,8 +6548,8 @@ namespace MetricFlowX
                                  ad_R,
                                  ad_face);
 
-            jacobian_matrix.add(a_row, col, dFA_L + dFA_R);
-            jacobian_matrix.add(u_row, col, dFU_L + dFU_R);
+            jacobian_sink_.add(a_row, col, dFA_L + dFA_R);
+            jacobian_sink_.add(u_row, col, dFU_L + dFU_R);
           }
       }
   }
@@ -6545,21 +6614,21 @@ namespace MetricFlowX
         const types::global_dof_index u_row = face.u_hat_dof;
 
         const auto add_area_flux_jacobian = [&](const double coefficient) {
-          jacobian_matrix.add(a_row,
-                              a_row,
-                              coefficient * numerical_area_flux_derivative(
-                                              cell, f, y, 0., 0., 1., 0.));
-          jacobian_matrix.add(a_row,
-                              u_row,
-                              coefficient * numerical_area_flux_derivative(
-                                              cell, f, y, 0., 0., 0., 1.));
+          jacobian_sink_.add(a_row,
+                             a_row,
+                             coefficient * numerical_area_flux_derivative(
+                                             cell, f, y, 0., 0., 1., 0.));
+          jacobian_sink_.add(a_row,
+                             u_row,
+                             coefficient * numerical_area_flux_derivative(
+                                             cell, f, y, 0., 0., 0., 1.));
           for (unsigned int j = 0; j < cell->get_fe().n_dofs_per_cell(); ++j)
             {
               const double dA = fef[area_extractor].value(j, 0);
               const double dU = fef[velocity_extractor].value(j, 0);
               const double derivative =
                 numerical_area_flux_derivative(cell, f, y, dA, dU, 0., 0.);
-              jacobian_matrix.add(a_row, ldofs[j], coefficient * derivative);
+              jacobian_sink_.add(a_row, ldofs[j], coefficient * derivative);
             }
         };
 
@@ -6567,8 +6636,8 @@ namespace MetricFlowX
           {
             if (include_invariant_terms)
               {
-                jacobian_matrix.add(a_row, a_row, 1.0);
-                jacobian_matrix.add(u_row, u_row, 1.0);
+                jacobian_sink_.add(a_row, a_row, 1.0);
+                jacobian_sink_.add(u_row, u_row, 1.0);
               }
           }
         else if (bid == 0) // inflow
@@ -6581,9 +6650,9 @@ namespace MetricFlowX
 
             // \partialR2/\partialA_hat,
             // \partialR2/\partialU_hat
-            jacobian_matrix.add(u_row, a_row, -4.0 * dc_hat);
+            jacobian_sink_.add(u_row, a_row, -4.0 * dc_hat);
             if (include_invariant_terms)
-              jacobian_matrix.add(u_row, u_row, 1.0);
+              jacobian_sink_.add(u_row, u_row, 1.0);
 
             // \partialR2/\partial(A_int, U_int) — block (2,1)
             for (unsigned int j = 0; j < cell->get_fe().n_dofs_per_cell(); ++j)
@@ -6594,27 +6663,27 @@ namespace MetricFlowX
                                        0.;
                 // \partialW2_int/\partialw_int = phi_U -
                 // 4*dc_int*phi_A
-                jacobian_matrix.add(u_row,
-                                    ldofs[j],
-                                    -(phi_U - 4.0 * dc_int * phi_A));
+                jacobian_sink_.add(u_row,
+                                   ldofs[j],
+                                   -(phi_U - 4.0 * dc_int * phi_A));
               }
           }
         else if (sealed_terminal_ids.count(bid))
           {
             const double sign = f == 1 ? 1. : -1.;
             add_area_flux_jacobian(1.0);
-            jacobian_matrix.add(u_row, a_row, sign * 4. * dc_hat);
+            jacobian_sink_.add(u_row, a_row, sign * 4. * dc_hat);
             if (include_invariant_terms)
-              jacobian_matrix.add(u_row, u_row, 1.);
+              jacobian_sink_.add(u_row, u_row, 1.);
             for (unsigned int j = 0; j < cell->get_fe().n_dofs_per_cell(); ++j)
               {
                 const double phi_U = include_invariant_terms ?
                                        fef[velocity_extractor].value(j, 0) :
                                        0.;
-                jacobian_matrix.add(u_row,
-                                    ldofs[j],
-                                    -phi_U - sign * 4. * dc_int *
-                                               fef[area_extractor].value(j, 0));
+                jacobian_sink_.add(u_row,
+                                   ldofs[j],
+                                   -phi_U - sign * 4. * dc_int *
+                                              fef[area_extractor].value(j, 0));
               }
           }
         else if (terminal_links.count(bid))
@@ -6633,31 +6702,31 @@ namespace MetricFlowX
                   if (rcr_pc_dof.count(other))
                     {
                       if (include_invariant_terms)
-                        jacobian_matrix.add(a_row,
-                                            terminal_pressure_dof(other),
-                                            -resistance / edge_resistance);
+                        jacobian_sink_.add(a_row,
+                                           terminal_pressure_dof(other),
+                                           -resistance / edge_resistance);
                     }
                   else
-                    jacobian_matrix.add(a_row,
-                                        terminal_pressure_dof(other),
-                                        -resistance / edge_resistance *
-                                          terminal_pressure_derivative(other,
-                                                                       y));
+                    jacobian_sink_.add(a_row,
+                                       terminal_pressure_dof(other),
+                                       -resistance / edge_resistance *
+                                         terminal_pressure_derivative(other,
+                                                                      y));
               }
-            jacobian_matrix.add(a_row, a_row, dPdA_hat);
+            jacobian_sink_.add(a_row, a_row, dPdA_hat);
             add_area_flux_jacobian(-resistance);
-            jacobian_matrix.add(u_row, a_row, sign * 4. * dc_hat);
+            jacobian_sink_.add(u_row, a_row, sign * 4. * dc_hat);
             if (include_invariant_terms)
-              jacobian_matrix.add(u_row, u_row, 1.);
+              jacobian_sink_.add(u_row, u_row, 1.);
             for (unsigned int j = 0; j < cell->get_fe().n_dofs_per_cell(); ++j)
               {
                 const double phi_U = include_invariant_terms ?
                                        fef[velocity_extractor].value(j, 0) :
                                        0.;
-                jacobian_matrix.add(u_row,
-                                    ldofs[j],
-                                    -phi_U - sign * 4. * dc_int *
-                                               fef[area_extractor].value(j, 0));
+                jacobian_sink_.add(u_row,
+                                   ldofs[j],
+                                   -phi_U - sign * 4. * dc_int *
+                                              fef[area_extractor].value(j, 0));
               }
           }
         else if (outlet_type == "RCR" && rcr_map.count(bid) &&
@@ -6667,20 +6736,20 @@ namespace MetricFlowX
             const auto  &rcr        = rcr_map.at(bid);
             const double sign       = f == 1 ? 1. : -1.;
             const double resistance = rcr.C > 0. ? rcr.R1 : rcr.R1 + rcr.R2;
-            jacobian_matrix.add(a_row, a_row, dPdA_hat);
+            jacobian_sink_.add(a_row, a_row, dPdA_hat);
             add_area_flux_jacobian(-resistance);
-            jacobian_matrix.add(u_row, a_row, sign * 4. * dc_hat);
+            jacobian_sink_.add(u_row, a_row, sign * 4. * dc_hat);
             if (include_invariant_terms)
-              jacobian_matrix.add(u_row, u_row, 1.);
+              jacobian_sink_.add(u_row, u_row, 1.);
             for (unsigned int j = 0; j < cell->get_fe().n_dofs_per_cell(); ++j)
               {
                 const double phi_A = fef[area_extractor].value(j, 0);
                 const double phi_U = include_invariant_terms ?
                                        fef[velocity_extractor].value(j, 0) :
                                        0.;
-                jacobian_matrix.add(u_row,
-                                    ldofs[j],
-                                    -(phi_U + sign * 4. * dc_int * phi_A));
+                jacobian_sink_.add(u_row,
+                                   ldofs[j],
+                                   -(phi_U + sign * 4. * dc_int * phi_A));
               }
           }
         else // Reflection
@@ -6692,15 +6761,15 @@ namespace MetricFlowX
 
             // \partialR1/\partialA_hat,
             // \partialR1/\partialU_hat
-            jacobian_matrix.add(a_row, a_row, 4.0 * dc_hat);
+            jacobian_sink_.add(a_row, a_row, 4.0 * dc_hat);
             if (include_invariant_terms)
-              jacobian_matrix.add(a_row, u_row, 1.0);
+              jacobian_sink_.add(a_row, u_row, 1.0);
 
             // \partialR2/\partialA_hat,
             // \partialR2/\partialU_hat
-            jacobian_matrix.add(u_row, a_row, -4.0 * dc_hat);
+            jacobian_sink_.add(u_row, a_row, -4.0 * dc_hat);
             if (include_invariant_terms)
-              jacobian_matrix.add(u_row, u_row, 1.0);
+              jacobian_sink_.add(u_row, u_row, 1.0);
 
             // \partialR1 and \partialR2 /\partial(A_int,U_int)
             // via W1_int
@@ -6711,8 +6780,8 @@ namespace MetricFlowX
                                        fef[velocity_extractor].value(j, 0) :
                                        0.;
                 const double dW1   = phi_U + 4.0 * dc_int * phi_A;
-                jacobian_matrix.add(a_row, ldofs[j], -dW1);
-                jacobian_matrix.add(u_row, ldofs[j], Rt * dW1);
+                jacobian_sink_.add(a_row, ldofs[j], -dW1);
+                jacobian_sink_.add(u_row, ldofs[j], Rt * dW1);
               }
           }
       }
@@ -6740,11 +6809,11 @@ namespace MetricFlowX
 
         // The capacitor residual is C*Pc_dot - Q_out + discharge.
         const auto bid = cell->face(f)->boundary_id();
-        jacobian_matrix.add(
+        jacobian_sink_.add(
           pc_dof,
           face.a_hat_dof,
           numerical_area_flux_derivative(cell, f, y, 0., 0., 1., 0.));
-        jacobian_matrix.add(
+        jacobian_sink_.add(
           pc_dof,
           face.u_hat_dof,
           numerical_area_flux_derivative(cell, f, y, 0., 0., 0., 1.));
@@ -6759,7 +6828,7 @@ namespace MetricFlowX
               cell->get_fe().shape_value_component(j, unit_point, 0);
             const double dU =
               cell->get_fe().shape_value_component(j, unit_point, 1);
-            jacobian_matrix.add(
+            jacobian_sink_.add(
               pc_dof,
               cell_dofs[j],
               numerical_area_flux_derivative(cell, f, y, dA, dU, 0., 0.));
@@ -6774,25 +6843,25 @@ namespace MetricFlowX
                 if (rcr_pc_dof.count(other))
                   {
                     if (include_invariant_terms)
-                      jacobian_matrix.add(pc_dof,
-                                          terminal_pressure_dof(other),
-                                          1. / resistance);
+                      jacobian_sink_.add(pc_dof,
+                                         terminal_pressure_dof(other),
+                                         1. / resistance);
                   }
                 else
-                  jacobian_matrix.add(pc_dof,
-                                      terminal_pressure_dof(other),
-                                      terminal_pressure_derivative(other, y) /
-                                        resistance);
+                  jacobian_sink_.add(pc_dof,
+                                     terminal_pressure_dof(other),
+                                     terminal_pressure_derivative(other, y) /
+                                       resistance);
               }
             if (include_invariant_terms)
-              jacobian_matrix.add(pc_dof, pc_dof, -conductance);
+              jacobian_sink_.add(pc_dof, pc_dof, -conductance);
           }
         else if (include_invariant_terms)
-          jacobian_matrix.add(pc_dof, pc_dof, -1.0 / rcr.R2);
+          jacobian_sink_.add(pc_dof, pc_dof, -1.0 / rcr.R2);
 
         // res_A = P(Â) - R1*Q - Pc  ->  d(res_A)/dPc = -1
         if (include_invariant_terms)
-          jacobian_matrix.add(face.a_hat_dof, pc_dof, -1.0);
+          jacobian_sink_.add(face.a_hat_dof, pc_dof, -1.0);
       }
   }
 
@@ -6897,14 +6966,14 @@ namespace MetricFlowX
           for (unsigned int i = 0; i < K; ++i)
             {
               const auto &hf = J.half_faces[i];
-              jacobian_matrix.add(a_row[0],
-                                  a_row[i],
-                                  numerical_area_flux_derivative(
-                                    hf.cell, hf.face_no, y, 0., 0., 1., 0.));
-              jacobian_matrix.add(a_row[0],
-                                  u_row[i],
-                                  numerical_area_flux_derivative(
-                                    hf.cell, hf.face_no, y, 0., 0., 0., 1.));
+              jacobian_sink_.add(a_row[0],
+                                 a_row[i],
+                                 numerical_area_flux_derivative(
+                                   hf.cell, hf.face_no, y, 0., 0., 1., 0.));
+              jacobian_sink_.add(a_row[0],
+                                 u_row[i],
+                                 numerical_area_flux_derivative(
+                                   hf.cell, hf.face_no, y, 0., 0., 0., 1.));
 
               hp_fef.reinit(hf.cell, hf.face_no);
               const auto &fef = hp_fef.get_present_fe_values();
@@ -6913,11 +6982,10 @@ namespace MetricFlowX
                 {
                   const double dA = fef[area_extractor].value(j, 0);
                   const double dU = fef[velocity_extractor].value(j, 0);
-                  jacobian_matrix.add(
-                    a_row[0],
-                    cell_dofs[i][j],
-                    numerical_area_flux_derivative(
-                      hf.cell, hf.face_no, y, dA, dU, 0., 0.));
+                  jacobian_sink_.add(a_row[0],
+                                     cell_dofs[i][j],
+                                     numerical_area_flux_derivative(
+                                       hf.cell, hf.face_no, y, dA, dU, 0., 0.));
                 }
             }
 
@@ -6929,12 +6997,12 @@ namespace MetricFlowX
 
             // \partialH_0/\partialA_hat_0 ,
             // \partialH_0/\partialU_hat_0
-            jacobian_matrix.add(u_row[i - 1], a_row[0], dP_hat[0] / rho);
-            jacobian_matrix.add(u_row[i - 1], u_row[0], gamma * U_hat[0]);
+            jacobian_sink_.add(u_row[i - 1], a_row[0], dP_hat[0] / rho);
+            jacobian_sink_.add(u_row[i - 1], u_row[0], gamma * U_hat[0]);
             //  \partial(-H_i)/\partialA_hat_i,
             //  \partial(-H_i)/\partialU_hat_i
-            jacobian_matrix.add(u_row[i - 1], a_row[i], -dP_hat[i] / rho);
-            jacobian_matrix.add(u_row[i - 1], u_row[i], -gamma * U_hat[i]);
+            jacobian_sink_.add(u_row[i - 1], a_row[i], -dP_hat[i] / rho);
+            jacobian_sink_.add(u_row[i - 1], u_row[i], -gamma * U_hat[i]);
           }
 
         // Compat row for vessel 0 -> u_row[K-1]
@@ -6950,9 +7018,9 @@ namespace MetricFlowX
 
             // \partial/\partialA_hat_i, \partial/\partialU_hat_i of
             // (U_hat_i + s*4(c_hat_i - c0_i) - W_i)
-            jacobian_matrix.add(rr, a_row[i], s * 4.0 * dc_hat_v[i]);
+            jacobian_sink_.add(rr, a_row[i], s * 4.0 * dc_hat_v[i]);
             if (include_invariant_terms)
-              jacobian_matrix.add(rr, u_row[i], 1.0);
+              jacobian_sink_.add(rr, u_row[i], 1.0);
 
             // \partial(-W_i)/\partial(A_int_i, U_int_i)
             const unsigned int vid = J.half_faces[i].cell->material_id();
@@ -6970,7 +7038,7 @@ namespace MetricFlowX
                 // \partialW_i/\partialw = phi_U +
                 // s*4*dc_int_v[i]*phi_A
                 const double dW = phi_U + s * 4.0 * dc_int_v[i] * phi_A;
-                jacobian_matrix.add(rr, cell_dofs[i][j], -dW);
+                jacobian_sink_.add(rr, cell_dofs[i][j], -dW);
               }
             (void)vid;
           }

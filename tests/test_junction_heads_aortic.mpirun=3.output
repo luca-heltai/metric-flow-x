@@ -1,0 +1,5 @@
+
+DEAL::t=0.00000
+DEAL::aortic, 0 refinements, alpha 100000.: junction heads, 1 of 26 unknowns factorized, matches MUMPS
+DEAL::t=0.00000
+DEAL::aortic, 0 refinements, alpha 3000.00: junction heads, 1 of 26 unknowns factorized, matches MUMPS
