@@ -351,9 +351,9 @@ namespace MetricFlowX
     coupling.resize(n_cells * block_size * n_traces);
     cell_solution.resize(n_cells * block_size);
 
+    // Leave analysis and ordering to MUMPS. Forcing parallel analysis fails
+    // with INFOG(1) = -38 on builds without PT-Scotch or ParMETIS.
     set_default_option("-mfx_condensed_mat_mumps_icntl_20", "0");
-    set_default_option("-mfx_condensed_mat_mumps_icntl_28", "2");
-    set_default_option("-mfx_condensed_mat_mumps_icntl_29", "2");
   }
 
   template <int dim, int spacedim>
