@@ -73,6 +73,7 @@ set(METRIC_FLOW_X_SOURCES
   source/compatibility/fully_distributed_tria.cc
   source/checkpoint.cc
   source/blood_flow_system.cc
+  source/mixed_vessel.cc
   source/vessel_partitioning.cc
   source/blood_flow_initialization.cc
   source/inflow_series.cc

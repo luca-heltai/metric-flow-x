@@ -5297,6 +5297,45 @@ namespace MetricFlowX
   }
 
   template <int dim, int spacedim>
+  typename BloodFlowSystem<dim, spacedim>::WallExchangePressure
+  BloodFlowSystem<dim, spacedim>::wall_exchange_pressure(
+    const WallExchangePoint &point,
+    const VectorType        &state) const
+  {
+    const auto &cell = point.cell;
+    Assert(cell->is_locally_owned() && cell->id() == point.location.cell_id,
+           ExcInternalError());
+    const auto &table = end_shape_values_[cell->active_fe_index()];
+    const auto  n_q   = cell_quadrature_points_.size();
+    AssertIndexRange(point.quadrature_index, n_q);
+    std::vector<types::global_dof_index> indices(
+      cell->get_fe().n_dofs_per_cell());
+    cell->get_dof_indices(indices);
+    const auto reference = compute_a_d_at_point(cell, point.location.point);
+    WallExchangePressure                result;
+    double                              area = 0.;
+    const GhostedReadAccess<VectorType> values(state);
+    for (unsigned int i = 0; i < indices.size(); ++i)
+      if (table.component[i] == 0)
+        {
+          const auto phi = table.value[i * n_q + point.quadrature_index];
+          area += phi * values(indices[i]);
+          result.area_derivative.emplace_back(indices[i], phi);
+        }
+    result.value =
+      compute_pressure_value(std::max(area, minimum_positive_area_),
+                             cell->material_id(),
+                             reference);
+    const double derivative =
+      area > minimum_positive_area_ ?
+        compute_pressure_derivative(area, cell->material_id(), reference) :
+        0.;
+    for (auto &[index, phi] : result.area_derivative)
+      phi *= derivative;
+    return result;
+  }
+
+  template <int dim, int spacedim>
   void
   BloodFlowSystem<dim, spacedim>::visit_wall_exchange_points(
     const double                                          time,
@@ -5308,7 +5347,8 @@ namespace MetricFlowX
           const auto start = cell->vertex(0);
           const auto edge  = cell->vertex(1) - start;
           for (unsigned int q = 0; q < cell_quadrature_points_.size(); ++q)
-            visit({{time,
+            visit({cell,
+                   {time,
                     start + cell_quadrature_points_[q] * edge,
                     cell->material_id(),
                     cell->id()},
@@ -5383,6 +5423,7 @@ namespace MetricFlowX
           for (unsigned int q = 0; q < n_q; ++q)
             {
               const WallExchangePoint point{
+                cell,
                 {time,
                  start + cell_quadrature_points_[q] * edge,
                  cell->material_id(),

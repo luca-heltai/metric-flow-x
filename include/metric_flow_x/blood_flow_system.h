@@ -364,9 +364,10 @@ namespace MetricFlowX
      */
     struct WallExchangePoint
     {
-      PressureEvaluationPoint location;
-      double                  weight;
-      unsigned int            quadrature_index;
+      typename DoFHandler<dim, spacedim>::active_cell_iterator cell;
+      PressureEvaluationPoint                                  location;
+      double                                                   weight;
+      unsigned int                                             quadrature_index;
     };
 
     using WallExchangeProvider =
@@ -376,6 +377,19 @@ namespace MetricFlowX
         const WallExchangePoint &)>;
     using WallExchangeEntryVisitor = std::function<
       void(types::global_dof_index, types::global_dof_index, double)>;
+
+    struct WallExchangePressure
+    {
+      double                                                  value;
+      std::vector<std::pair<types::global_dof_index, double>> area_derivative;
+    };
+
+    /** Evaluate the native tube pressure and its area derivative at one
+     * wall exchange point. The caller adds any coupled external pressure.
+     */
+    WallExchangePressure
+    wall_exchange_pressure(const WallExchangePoint &point,
+                           const VectorType        &state) const;
 
     /** Visit the cell quadrature points owned by this rank. Couplings can use
      * the same weights to transfer the exchanged volume to their other domain.
