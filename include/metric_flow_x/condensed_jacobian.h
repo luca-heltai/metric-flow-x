@@ -47,8 +47,8 @@ namespace MetricFlowX
    *
    * The pattern of S is the union of the patterns seen so far. As long as a
    * new Jacobian fits into it, PETSc keeps the MUMPS analysis and only
-   * refactorizes. MUMPS options use the prefix "mfx_condensed_"; parallel
-   * analysis with ParMETIS and dense right-hand sides are the defaults.
+   * refactorizes. MUMPS options use the prefix "mfx_condensed_". By default,
+   * MUMPS chooses the analysis and ordering and uses dense right-hand sides.
    */
   template <int dim, int spacedim>
   class CondensedJacobian : public LocalJacobianTarget

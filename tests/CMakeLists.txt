@@ -18,3 +18,13 @@ if(_metric_flow_x_tests)
   set_tests_properties(${_metric_flow_x_tests} PROPERTIES
     RESOURCE_LOCK metric_flow_x_test_build)
 endif()
+
+# These regressions compare the reduced solve with a full PETSc/MUMPS solve.
+# Include the executable fixtures that deal.II generates for the MPI tests.
+if(NOT METRIC_FLOW_X_WITH_PETSC OR NOT DEAL_II_PETSC_WITH_MUMPS)
+  foreach(_test IN LISTS _metric_flow_x_tests)
+    if(_test MATCHES "test_condensed_jacobian[.]|test_junction_heads_")
+      set_tests_properties(${_test} PROPERTIES DISABLED TRUE)
+    endif()
+  endforeach()
+endif()
