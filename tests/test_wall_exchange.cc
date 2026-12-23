@@ -65,6 +65,26 @@ namespace
     flow.visit_wall_exchange_points(0., [&](const auto &point) {
       native_integral += point.weight * rate(point);
     });
+    const double sample_step = 1.e-6;
+    auto         sample_plus = y, sample_minus = y;
+    sample_plus.add(sample_step, direction);
+    sample_minus.add(-sample_step, direction);
+    flow.visit_wall_exchange_points(0., [&](const auto &point) {
+      const auto pressure = flow.wall_exchange_pressure(point, y);
+      AssertThrow(std::abs(pressure.value -
+                           flow.pressure(area, point.location.vessel_id)) <
+                    1.e-10 * std::abs(pressure.value),
+                  ExcInternalError());
+      double analytic = 0.;
+      for (const auto &[index, value] : pressure.area_derivative)
+        analytic += direction[index] * value;
+      const double fd =
+        (flow.wall_exchange_pressure(point, sample_plus).value -
+         flow.wall_exchange_pressure(point, sample_minus).value) /
+        (2. * sample_step);
+      AssertThrow(std::abs(fd - analytic) < 1.e-8 * std::abs(analytic),
+                  ExcInternalError());
+    });
     native_integral = Utilities::MPI::sum(native_integral, comm);
 
     auto residual = flow.make_state();
