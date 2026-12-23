@@ -359,6 +359,62 @@ namespace MetricFlowX
     using ExternalPressureProvider =
       std::function<double(const PressureEvaluationPoint &)>;
 
+    /** Native cell quadrature for wall exchange. The weight is a length in
+     * the reference vessel geometry. Positive exchange leaves the vessel.
+     */
+    struct WallExchangePoint
+    {
+      PressureEvaluationPoint location;
+      double                  weight;
+      unsigned int            quadrature_index;
+    };
+
+    using WallExchangeProvider =
+      std::function<double(const WallExchangePoint &)>;
+    using WallExchangeBasisProvider =
+      std::function<std::vector<std::pair<types::global_dof_index, double>>(
+        const WallExchangePoint &)>;
+    using WallExchangeEntryVisitor = std::function<
+      void(types::global_dof_index, types::global_dof_index, double)>;
+
+    /** Visit the cell quadrature points owned by this rank. Couplings can use
+     * the same weights to transfer the exchanged volume to their other domain.
+     */
+    void
+    visit_wall_exchange_points(
+      double                                                time,
+      const std::function<void(const WallExchangePoint &)> &visit) const;
+
+    /** Add the exchange part of F = M*ydot - R. The provider returns volume
+     * per time per vessel length. The continuity term is +psi. By default
+     * exchange transports zero axial momentum, giving -U*psi/A in the
+     * velocity residual. With mean-velocity transport the velocity term
+     * vanishes. No trace or capacitor rows are changed.
+     *
+     * State and destination have the native owned layout. Call collectively
+     * after setup(). The provider is sampled on owned cells only.
+     */
+    void
+    add_wall_exchange_residual(double                      time,
+                               const VectorType           &state,
+                               const WallExchangeProvider &exchange,
+                               VectorType                 &destination) const;
+
+    /** Visit the derivative of the wall contribution. The native visitor
+     * receives the derivative at fixed exchange. The second visitor receives
+     * its product with the supplied sparse derivative of exchange. The latter
+     * uses columns chosen by the caller and can include native or coupled
+     * fields. Both visitors receive owned rows and additive entries.
+     */
+    void
+    visit_wall_exchange_jacobian(
+      double                           time,
+      const VectorType                &state,
+      const WallExchangeProvider      &exchange,
+      const WallExchangeBasisProvider &exchange_basis,
+      const WallExchangeEntryVisitor  &native,
+      const WallExchangeEntryVisitor  &coupled) const;
+
     /** Nonzero derivatives of external pressure with respect to caller-owned
      * global coefficients. Repeated columns have additive semantics. */
     using ExternalPressureBasis =
@@ -1227,6 +1283,17 @@ namespace MetricFlowX
     // face_key(const typename DoFHandler<dim, spacedim>::active_cell_iterator
     // &cell,
     //          const unsigned int face_no) const;
+
+    std::string wall_exchange_momentum = "zero_axial_momentum";
+
+    void
+    assemble_wall_exchange(double                           time,
+                           const VectorType                &state,
+                           const WallExchangeProvider      &exchange,
+                           VectorType                      *destination,
+                           const WallExchangeBasisProvider &exchange_basis,
+                           const WallExchangeEntryVisitor  &native,
+                           const WallExchangeEntryVisitor  &coupled) const;
 
     double minimum_positive_area_ = 1e-10;
 

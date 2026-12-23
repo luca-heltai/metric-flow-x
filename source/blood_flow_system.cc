@@ -387,6 +387,11 @@ namespace MetricFlowX
       "Output network terminals CSV file",
       output_network_terminals_csv_file,
       "Table path (.csv or .h5) relative to Output directory, or absolute; empty disables output.");
+    add_parameter("Wall exchange momentum",
+                  wall_exchange_momentum,
+                  "Axial momentum carried by fluid crossing the wall.",
+                  ParameterAcceptor::prm,
+                  Patterns::Selection("zero_axial_momentum|mean_velocity"));
     add_parameter(
       "Output mass conservation CSV file",
       output_mass_conservation_csv_file,
@@ -5289,6 +5294,151 @@ namespace MetricFlowX
     residual.compress(VectorOperation::insert);
     if (verbosity > 1)
       deallog.pop();
+  }
+
+  template <int dim, int spacedim>
+  void
+  BloodFlowSystem<dim, spacedim>::visit_wall_exchange_points(
+    const double                                          time,
+    const std::function<void(const WallExchangePoint &)> &visit) const
+  {
+    for (const auto &cell : dof_handler_.active_cell_iterators())
+      if (cell->is_locally_owned())
+        {
+          const auto start = cell->vertex(0);
+          const auto edge  = cell->vertex(1) - start;
+          for (unsigned int q = 0; q < cell_quadrature_points_.size(); ++q)
+            visit({{time,
+                    start + cell_quadrature_points_[q] * edge,
+                    cell->material_id(),
+                    cell->id()},
+                   cell_quadrature_weights_[q] * edge.norm(),
+                   q});
+        }
+  }
+
+  template <int dim, int spacedim>
+  void
+  BloodFlowSystem<dim, spacedim>::add_wall_exchange_residual(
+    const double                time,
+    const VectorType           &state,
+    const WallExchangeProvider &exchange,
+    VectorType                 &destination) const
+  {
+    assemble_wall_exchange(time, state, exchange, &destination, {}, {}, {});
+  }
+
+  template <int dim, int spacedim>
+  void
+  BloodFlowSystem<dim, spacedim>::visit_wall_exchange_jacobian(
+    const double                     time,
+    const VectorType                &state,
+    const WallExchangeProvider      &exchange,
+    const WallExchangeBasisProvider &exchange_basis,
+    const WallExchangeEntryVisitor  &native,
+    const WallExchangeEntryVisitor  &coupled) const
+  {
+    AssertThrow(static_cast<bool>(exchange_basis) == static_cast<bool>(coupled),
+                ExcMessage(
+                  "Exchange derivatives require both basis and visitor."));
+    assemble_wall_exchange(
+      time, state, exchange, nullptr, exchange_basis, native, coupled);
+  }
+
+  template <int dim, int spacedim>
+  void
+  BloodFlowSystem<dim, spacedim>::assemble_wall_exchange(
+    const double                     time,
+    const VectorType                &state,
+    const WallExchangeProvider      &exchange,
+    VectorType                      *destination,
+    const WallExchangeBasisProvider &exchange_basis,
+    const WallExchangeEntryVisitor  &native,
+    const WallExchangeEntryVisitor  &coupled) const
+  {
+    AssertThrow(exchange, ExcMessage("A wall exchange provider is required."));
+    Assert(state.locally_owned_elements() == locally_owned_dofs_,
+           ExcInternalError());
+    Assert(!destination ||
+             destination->locally_owned_elements() == locally_owned_dofs_,
+           ExcInternalError());
+
+    std::optional<OwnedWriteAccess<VectorType>> output;
+    if (destination)
+      output.emplace(*destination);
+    const GhostedReadAccess<VectorType> values(state);
+    const bool                          velocity_correction =
+      wall_exchange_momentum == "zero_axial_momentum";
+    const unsigned int                   n_q = cell_quadrature_points_.size();
+    std::vector<types::global_dof_index> indices;
+    for (const auto &cell : dof_handler_.active_cell_iterators())
+      if (cell->is_locally_owned())
+        {
+          const auto   start  = cell->vertex(0);
+          const auto   edge   = cell->vertex(1) - start;
+          const double length = edge.norm();
+          const auto  &table  = end_shape_values_[cell->active_fe_index()];
+          indices.resize(cell->get_fe().n_dofs_per_cell());
+          cell->get_dof_indices(indices);
+          for (unsigned int q = 0; q < n_q; ++q)
+            {
+              const WallExchangePoint point{
+                {time,
+                 start + cell_quadrature_points_[q] * edge,
+                 cell->material_id(),
+                 cell->id()},
+                cell_quadrature_weights_[q] * length,
+                q};
+              const double psi = exchange(point);
+              double       A   = 0.;
+              double       U   = 0.;
+              if (velocity_correction)
+                for (unsigned int i = 0; i < indices.size(); ++i)
+                  {
+                    const double phi = table.value[i * n_q + q];
+                    if (table.component[i] == 0)
+                      A += phi * values(indices[i]);
+                    else if (table.component[i] == 1)
+                      U += phi * values(indices[i]);
+                  }
+              const double denominator = std::max(A, minimum_positive_area_);
+              const auto   basis       = exchange_basis ?
+                                           exchange_basis(point) :
+                                           decltype(exchange_basis(point)){};
+              for (unsigned int i = 0; i < indices.size(); ++i)
+                {
+                  const auto component = table.component[i];
+                  if (component > 1 || (component == 1 && !velocity_correction))
+                    continue;
+                  const double test = point.weight * table.value[i * n_q + q];
+                  const double sensitivity =
+                    component == 0 ? test : -U / denominator * test;
+                  if (destination)
+                    output->add(indices[i], sensitivity * psi);
+                  if (coupled)
+                    for (const auto &[column, value] : basis)
+                      coupled(indices[i], column, sensitivity * value);
+                  if (native && component == 1)
+                    for (unsigned int j = 0; j < indices.size(); ++j)
+                      {
+                        const double trial = table.value[j * n_q + q];
+                        if (table.component[j] == 0 &&
+                            A > minimum_positive_area_)
+                          native(indices[i],
+                                 indices[j],
+                                 U * psi / (denominator * denominator) * trial *
+                                   test);
+                        else if (table.component[j] == 1)
+                          native(indices[i],
+                                 indices[j],
+                                 -psi / denominator * trial * test);
+                      }
+                }
+            }
+        }
+    output.reset();
+    if (destination)
+      destination->compress(VectorOperation::add);
   }
 
   template <int dim, int spacedim>
