@@ -19,6 +19,7 @@
 #include <deal.II/base/timer.h>
 
 #include <metric_flow_x/blood_flow_system.h> // header exposing BloodFlowSystem
+#include <metric_flow_x/condensed_jacobian.h>
 #include <metric_flow_x/ida_error_guard.h>
 #include <metric_flow_x/serial_direct_solver.h>
 #include <metric_flow_x/tolerance_ramp.h>
@@ -502,7 +503,21 @@ namespace MetricFlowX
 #if defined(DEAL_II_WITH_MUMPS) && DEAL_II_VERSION_GTE(9, 7, 0)
             std::unique_ptr<SparseDirectMUMPS> native;
 #endif
+#if defined(METRIC_FLOW_X_WITH_PETSC) && defined(DEAL_II_PETSC_WITH_MUMPS)
+            // Built on first use; condensed_ready is false when the last
+            // Jacobian fell back to the full matrix.
+            std::unique_ptr<CondensedJacobian<1, 3>> condensed;
+            bool                                     condensed_ready = false;
+            types::global_dof_index                  condensed_reported =
+              numbers::invalid_dof_index;
+#endif
           } direct_factors;
+#if !defined(METRIC_FLOW_X_WITH_PETSC) || !defined(DEAL_II_PETSC_WITH_MUMPS)
+          AssertThrow(
+            !problem.condense_cell_unknowns || !problem.use_direct_solver,
+            ExcMessage(
+              "Condense cell unknowns requires the PETSc backend with MUMPS."));
+#endif
           ida.setup_jacobian = [&](const double      t,
                                    const VectorType &y,
                                    const VectorType &ydot,
@@ -511,7 +526,77 @@ namespace MetricFlowX
               ++ic_jacobian_setups;
             ++problem.ida_jacobian_evaluations;
             TimerOutput::Scope ts(problem.computing_timer, "setup_jacobian");
-            problem.assemble_jacobian(t, y, ydot, alpha);
+            bool               jacobian_assembled = false;
+#if defined(METRIC_FLOW_X_WITH_PETSC) && defined(DEAL_II_PETSC_WITH_MUMPS)
+            if (problem.use_direct_solver && problem.condense_cell_unknowns)
+              {
+                auto &condensed = direct_factors.condensed;
+                if (!condensed)
+                  {
+                    const auto junction_traces =
+                      problem.reduce_to_junction_heads ?
+                        problem.junction_trace_dofs() :
+                        decltype(problem.junction_trace_dofs()){};
+                    condensed = std::make_unique<CondensedJacobian<1, 3>>(
+                      problem.dof_handler_,
+                      problem.locally_owned_dofs_,
+                      problem.locally_relevant_dofs_,
+                      problem.jacobian_matrix,
+                      problem.mpi_communicator_,
+                      problem.reduce_to_junction_heads ? &junction_traces :
+                                                         nullptr);
+                    if (problem.reduce_to_junction_heads &&
+                        !condensed->uses_junction_heads())
+                      problem.pcout
+                        << "Condensed direct solver: the network structure "
+                           "does not allow junction heads (vessels of several "
+                           "cells or coupled terminals); using the traces.\n";
+                  }
+                // Assemble straight into the per-cell storage unless the
+                // distributed matrix is needed anyway (external pressure
+                // coupling, Jacobian export).
+                if (!problem.external_pressure_provider &&
+                    problem.jacobian_export_filename.empty())
+                  {
+                    condensed->begin_assembly();
+                    problem.assemble_jacobian_into(
+                      t, y, ydot, alpha, *condensed);
+                    direct_factors.condensed_ready = condensed->setup();
+                  }
+                else
+                  {
+                    problem.assemble_jacobian(t, y, ydot, alpha);
+                    jacobian_assembled = true;
+                    direct_factors.condensed_ready =
+                      condensed->setup(problem.jacobian_matrix);
+                  }
+                if (direct_factors.condensed_ready)
+                  {
+                    if (direct_factors.condensed_reported !=
+                        condensed->n_factorized_dofs())
+                      {
+                        direct_factors.condensed_reported =
+                          condensed->n_factorized_dofs();
+                        problem.pcout << "Condensed direct solver: MUMPS on "
+                                      << condensed->n_factorized_dofs()
+                                      << " of " << problem.n_total_dofs
+                                      << " unknowns ("
+                                      << (condensed->uses_junction_heads() ?
+                                            "junction heads" :
+                                            "traces")
+                                      << ").\n";
+                      }
+                    return 0;
+                  }
+                // A singular cell block (e.g. alpha = 0 without a cell mass
+                // term): solve this Jacobian with the full matrix instead.
+                problem.pcout << "Condensed direct solver: singular cell block "
+                              << "at t = " << t << ", alpha = " << alpha
+                              << "; using the full matrix for this Jacobian.\n";
+              }
+#endif
+            if (!jacobian_assembled)
+              problem.assemble_jacobian(t, y, ydot, alpha);
             problem.ensure_linear_system_matrix();
             problem.linear_system_matrix.copy_from(problem.jacobian_matrix);
 
@@ -599,6 +684,13 @@ namespace MetricFlowX
 
             if (problem.use_direct_solver)
               {
+#if defined(METRIC_FLOW_X_WITH_PETSC) && defined(DEAL_II_PETSC_WITH_MUMPS)
+                if (direct_factors.condensed_ready)
+                  {
+                    direct_factors.condensed->solve(r, z);
+                    return 0;
+                  }
+#endif
 #if defined(METRIC_FLOW_X_WITH_PETSC) && defined(DEAL_II_WITH_MUMPS) && \
   !defined(DEAL_II_PETSC_WITH_MUMPS) && DEAL_II_VERSION_GTE(9, 7, 0)
                 if (direct_factors.native)

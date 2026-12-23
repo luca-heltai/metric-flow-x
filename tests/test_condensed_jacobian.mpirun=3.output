@@ -1,0 +1,15 @@
+
+DEAL::t=0.00000
+DEAL::state transmission, alpha 100000., from matrix: matches MUMPS
+DEAL::t=0.00000
+DEAL::state transmission, alpha 100000., local assembly: matches MUMPS
+DEAL::t=0.00000
+DEAL::state transmission, alpha 2000.00, local assembly: matches MUMPS
+DEAL::t=0.00000
+DEAL::state transmission, alpha 7.00000e+06, local assembly: matches MUMPS
+DEAL::t=0.00000
+DEAL::flux transmission, alpha 100000., from matrix: matches MUMPS
+DEAL::t=0.00000
+DEAL::flux transmission, alpha 100000., local assembly: matches MUMPS
+DEAL::Zero Jacobian: reported as singular
+DEAL::Reduced pattern builds: 2
