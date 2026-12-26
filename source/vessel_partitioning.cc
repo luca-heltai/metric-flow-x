@@ -111,7 +111,7 @@ namespace MetricFlowX
       }
     if (!terminal_connections_csv_file.empty())
       {
-        const auto csv = internal::read_table(
+        const rapidcsv::Document csv = internal::read_table(
           terminal_connections_csv_file,
           {{"boundary0", internal::TableColumn::Type::integer},
            {"boundary1", internal::TableColumn::Type::integer},
