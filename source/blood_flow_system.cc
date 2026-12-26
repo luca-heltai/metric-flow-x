@@ -1447,14 +1447,15 @@ namespace MetricFlowX
       return result;
     rapidcsv::SeparatorParams separators(',', true);
     separators.mQuotedLinebreaks = true;
-    const auto csv     = internal::read_table(terminal_parameters_csv_file,
-                                              {{"boundary_id", ColumnType::integer},
-                                               {"R1", ColumnType::real, true},
-                                               {"R2", ColumnType::real, true},
-                                               {"C", ColumnType::real, true},
-                                               {"label", ColumnType::text, true}},
-                                          separators);
-    const auto columns = csv.GetColumnNames();
+    const rapidcsv::Document csv =
+      internal::read_table(terminal_parameters_csv_file,
+                           {{"boundary_id", ColumnType::integer},
+                            {"R1", ColumnType::real, true},
+                            {"R2", ColumnType::real, true},
+                            {"C", ColumnType::real, true},
+                            {"label", ColumnType::text, true}},
+                           separators);
+    const auto            columns = csv.GetColumnNames();
     std::set<std::string> column_names;
     for (const auto &name : columns)
       AssertThrow(!name.empty() && column_names.insert(name).second,
@@ -2227,7 +2228,7 @@ namespace MetricFlowX
     std::vector<TerminalConnection> connections = input_terminal_connections;
     if (!in_memory_physics)
       {
-        const auto csv =
+        const rapidcsv::Document csv =
           internal::read_table(terminal_connections_csv_file,
                                {{"boundary0", ColumnType::integer},
                                 {"boundary1", ColumnType::integer},
